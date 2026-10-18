@@ -71,13 +71,6 @@ public final class CCodeGenerator {
         lines.add("");
 
         if (result.status() == ResultStatus.VIOLATION) {
-            var reversed = new ArrayList<>(addresses);
-            Collections.reverse(reversed);
-            for (int addr : reversed) {
-                if ("freed".equals(result.nodeStates().get(addr))) {
-                    lines.add("    free(n" + addr + ");");
-                }
-            }
             lines.add("    puts(\"HEAP_MAPPER_TARGET_REACHED\");");
             lines.add("");
         }
