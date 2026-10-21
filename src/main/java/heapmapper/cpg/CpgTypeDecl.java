@@ -51,7 +51,23 @@ public record CpgTypeDecl(
             FieldKind kind,
             String typeId,
             String referencedTypeId,
+            int pointerDepth,
             SourceLocation location) {
+
+        public Field(
+                String name,
+                FieldKind kind,
+                String typeId,
+                String referencedTypeId,
+                SourceLocation location) {
+            this(
+                    name,
+                    kind,
+                    typeId,
+                    referencedTypeId,
+                    kind == FieldKind.POINTER || kind == FieldKind.FUNCTION_POINTER ? 1 : 0,
+                    location);
+        }
 
         public Field {
             requireText(name, "field name");
@@ -63,6 +79,17 @@ public record CpgTypeDecl(
             } else if (referencedTypeId != null) {
                 throw new IllegalArgumentException(
                         "non-pointer field '" + name + "' must not reference another type");
+            }
+            if ((kind == FieldKind.POINTER || kind == FieldKind.FUNCTION_POINTER)
+                    && pointerDepth < 1) {
+                throw new IllegalArgumentException(
+                        "pointer field '" + name + "' requires positive pointer depth");
+            }
+            if (kind != FieldKind.POINTER
+                    && kind != FieldKind.FUNCTION_POINTER
+                    && pointerDepth != 0) {
+                throw new IllegalArgumentException(
+                        "non-pointer field '" + name + "' must have pointer depth 0");
             }
         }
     }

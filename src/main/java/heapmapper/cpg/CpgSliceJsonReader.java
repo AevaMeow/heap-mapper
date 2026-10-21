@@ -77,11 +77,20 @@ public final class CpgSliceJsonReader {
             var fields = new ArrayList<CpgTypeDecl.Field>();
             for (JsonNode field : requiredArray(node, "fields")) {
                 requireObjectValue(field, "CPG type field");
+                CpgTypeDecl.FieldKind kind =
+                        requiredEnum(field, "kind", CpgTypeDecl.FieldKind.class);
                 fields.add(new CpgTypeDecl.Field(
                         requiredString(field, "name"),
-                        requiredEnum(field, "kind", CpgTypeDecl.FieldKind.class),
+                        kind,
                         requiredString(field, "type_id"),
                         optionalString(field, "referenced_type_id"),
+                        optionalInt(
+                                field,
+                                "pointer_depth",
+                                kind == CpgTypeDecl.FieldKind.POINTER
+                                                || kind == CpgTypeDecl.FieldKind.FUNCTION_POINTER
+                                        ? 1
+                                        : 0),
                         parseLocation(requiredObject(field, "location"))));
             }
             types.add(new CpgTypeDecl(
@@ -267,6 +276,15 @@ public final class CpgSliceJsonReader {
         JsonNode value = node.get(key);
         if (value == null || !value.isIntegralNumber() || !value.canConvertToInt()) {
             throw new IllegalArgumentException("CPG slice is missing integer '" + key + "'");
+        }
+        return value.intValue();
+    }
+
+    private static int optionalInt(JsonNode node, String key, int defaultValue) {
+        JsonNode value = node.get(key);
+        if (value == null || value.isNull()) return defaultValue;
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+            throw new IllegalArgumentException("'" + key + "' must be an integer");
         }
         return value.intValue();
     }

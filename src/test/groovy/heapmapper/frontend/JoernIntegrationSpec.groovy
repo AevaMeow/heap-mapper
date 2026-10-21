@@ -5,6 +5,8 @@ import heapmapper.cpg.CpgExpression
 import heapmapper.cpg.CpgNode
 import heapmapper.cpg.SourceLocation
 import heapmapper.cpg.TargetPoint
+import heapmapper.extractor.CpgStructureExtractor
+import heapmapper.model.FieldModel
 import spock.lang.Requires
 import spock.lang.Specification
 
@@ -39,5 +41,13 @@ class JoernIntegrationSpec extends Specification {
         slice.nodes()[1].fieldAccesses()*.fieldName() == ["payload"]
         slice.edges()*.kind() == [CpgEdge.Kind.CONTROL]
         slice.edges()*.branch() == [CpgEdge.BranchPolarity.TRUE]
+
+        and:
+        def structure = new CpgStructureExtractor().extract(slice)
+        structure.name() == "Artifact"
+        structure.fields() == [
+            FieldModel.intField("payload"),
+            FieldModel.pointerField("following", "Artifact")
+        ]
     }
 }

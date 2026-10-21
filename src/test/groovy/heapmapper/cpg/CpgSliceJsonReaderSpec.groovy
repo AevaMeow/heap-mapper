@@ -159,8 +159,22 @@ class CpgSliceJsonReaderSpec extends Specification {
         cell.kind() == CpgTypeDecl.Kind.STRUCT
         cell.fields()*.name() == ["value", "next"]
         cell.fields()[0].kind() == CpgTypeDecl.FieldKind.INTEGER
+        cell.fields()[0].pointerDepth() == 0
         cell.fields()[1].kind() == CpgTypeDecl.FieldKind.POINTER
+        cell.fields()[1].pointerDepth() == 1
         cell.fields()[1].referencedTypeId() == "type:Cell"
+    }
+
+    def "reads explicit pointer depth from a version 1 field"() {
+        given:
+        def root = JSON.readTree(minimalSlice())
+        root.withArray("types")[0].withArray("fields")[1].put("pointer_depth", 2)
+
+        when:
+        def slice = CpgSliceJsonReader.parse(root)
+
+        then:
+        slice.types()[0].fields()[1].pointerDepth() == 2
     }
 
     def "accepts arbitrary type and field names"() {
