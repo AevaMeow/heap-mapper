@@ -69,24 +69,46 @@ def location(file: String, line: Int, column: Option[Int]): Obj =
 
 def parameterId(parameter: MethodParameterIn): String = s"parameter:${parameter.id}"
 
-def symbolId(parameter: MethodParameterIn): String = s"symbol:${parameter.id}"
+def nodeId(node: StoredNode): String = s"node:${node.id}"
 
-def parameterFor(identifier: Identifier, parameters: List[MethodParameterIn]): MethodParameterIn = {
-  val declarationIds = identifier.refsTo.l.collect {
-    case parameter: MethodParameterIn => parameter.id
-  }.toSet
-  parameters.find(parameter => declarationIds.contains(parameter.id)).getOrElse(
-    fail(s"unsupported non-parameter symbol '${identifier.name}'")
-  )
+def symbolId(declaration: StoredNode): String = s"symbol:${declaration.id}"
+
+def declarationFor(
+  identifier: Identifier,
+  parameters: List[MethodParameterIn],
+  locals: List[Local]
+): StoredNode = {
+  val declarationIds = identifier.refsTo.id.toSet
+  parameters.find(parameter => declarationIds.contains(parameter.id))
+    .orElse(locals.find(local => declarationIds.contains(local.id)))
+    .getOrElse(fail(s"unsupported unresolved symbol '${identifier.name}'"))
 }
 
-def symbol(parameter: MethodParameterIn, declarations: List[TypeDecl]): Obj =
+def declarationName(declaration: StoredNode): String = declaration match {
+  case parameter: MethodParameterIn => parameter.name
+  case local: Local => local.name
+  case _ => fail(s"unsupported symbol declaration ${declaration.label}")
+}
+
+def declarationType(declaration: StoredNode): String = declaration match {
+  case parameter: MethodParameterIn => parameter.typeFullName
+  case local: Local => local.typeFullName
+  case _ => fail(s"unsupported symbol declaration ${declaration.label}")
+}
+
+def declarationId(declaration: StoredNode): String = declaration match {
+  case parameter: MethodParameterIn => parameterId(parameter)
+  case local: Local => nodeId(local)
+  case _ => fail(s"unsupported symbol declaration ${declaration.label}")
+}
+
+def symbol(declaration: StoredNode, declarations: List[TypeDecl]): Obj =
   Obj(
-    "id" -> Str(symbolId(parameter)),
-    "declaration_id" -> Str(parameterId(parameter)),
-    "name" -> Str(parameter.name),
-    "type_id" -> Str(semanticTypeId(parameter.typeFullName, declarations)),
-    "pointer_depth" -> Num(pointerDepth(parameter.typeFullName))
+    "id" -> Str(symbolId(declaration)),
+    "declaration_id" -> Str(declarationId(declaration)),
+    "name" -> Str(declarationName(declaration)),
+    "type_id" -> Str(semanticTypeId(declarationType(declaration), declarations)),
+    "pointer_depth" -> Num(pointerDepth(declarationType(declaration)))
   )
 
 def fieldTypeId(typeName: String, declarations: List[TypeDecl]): String =
@@ -96,20 +118,22 @@ def fieldTypeId(typeName: String, declarations: List[TypeDecl]): String =
 def directField(
   call: Call,
   parameters: List[MethodParameterIn],
+  locals: List[Local],
   declarations: List[TypeDecl]
-): (MethodParameterIn, String, String, String) = {
+): (StoredNode, String, String, String) = {
   val arguments = call.argument.l
   if (arguments.size != 2) fail(s"unsupported field access '${call.code}'")
   val base = arguments.head match {
-    case identifier: Identifier => parameterFor(identifier, parameters)
+    case identifier: Identifier => declarationFor(identifier, parameters, locals)
     case _ => fail(s"only one-level field access is supported: '${call.code}'")
   }
   val fieldName = arguments(1) match {
     case field: FieldIdentifier => field.canonicalName
     case _ => fail(s"field access has no field identifier: '${call.code}'")
   }
-  val declaration = resolveDeclaration(base.typeFullName, declarations).getOrElse(
-    fail(s"missing type declaration for '${baseType(base.typeFullName)}'")
+  val baseTypeName = declarationType(base)
+  val declaration = resolveDeclaration(baseTypeName, declarations).getOrElse(
+    fail(s"missing type declaration for '${baseType(baseTypeName)}'")
   )
   val member = declaration.member.nameExact(fieldName).headOption.getOrElse(
     fail(s"type '${declaration.name}' has no field '$fieldName'")
@@ -120,13 +144,14 @@ def directField(
 def expression(
   value: Expression,
   parameters: List[MethodParameterIn],
+  locals: List[Local],
   declarations: List[TypeDecl]
 ): Value = value match {
   case identifier: Identifier if identifier.code.contains("NULL") =>
     Obj("kind" -> Str("NULL"))
   case identifier: Identifier =>
-    val parameter = parameterFor(identifier, parameters)
-    Obj("kind" -> Str("SYMBOL"), "symbol_id" -> Str(symbolId(parameter)))
+    val declaration = declarationFor(identifier, parameters, locals)
+    Obj("kind" -> Str("SYMBOL"), "symbol_id" -> Str(symbolId(declaration)))
   case literal: Literal =>
     val number = literal.code.trim.toIntOption.getOrElse(
       fail(s"unsupported literal '${literal.code}'")
@@ -138,11 +163,21 @@ def expression(
     Obj(
       "kind" -> Str("BINARY"),
       "operator" -> Str(if (call.name.endsWith("notEquals")) "NOT_EQUALS" else "EQUALS"),
-      "left" -> expression(arguments.head, parameters, declarations),
-      "right" -> expression(arguments(1), parameters, declarations)
+      "left" -> expression(arguments.head, parameters, locals, declarations),
+      "right" -> expression(arguments(1), parameters, locals, declarations)
+    )
+  case call: Call if call.name == "<operator>.assignment" =>
+    val arguments = call.argument.l
+    if (arguments.size != 2) fail(s"assignment has ${arguments.size} operands")
+    Obj(
+      "kind" -> Str("BINARY"),
+      "operator" -> Str("ASSIGN"),
+      "left" -> expression(arguments.head, parameters, locals, declarations),
+      "right" -> expression(arguments(1), parameters, locals, declarations)
     )
   case call: Call if call.name == "<operator>.indirectFieldAccess" =>
-    val (base, fieldName, ownerType, resultType) = directField(call, parameters, declarations)
+    val (base, fieldName, ownerType, resultType) =
+      directField(call, parameters, locals, declarations)
     Obj(
       "kind" -> Str("FIELD"),
       "base_symbol_id" -> Str(symbolId(base)),
@@ -153,54 +188,254 @@ def expression(
   case other => fail(s"unsupported expression '${other.code}' (${other.label})")
 }
 
-def usedParameters(value: Expression, parameters: List[MethodParameterIn]): List[MethodParameterIn] =
+def usedDeclarations(
+  value: Expression,
+  parameters: List[MethodParameterIn],
+  locals: List[Local]
+): List[StoredNode] = {
+  usedIdentifiers(value)
+    .map(identifier => declarationFor(identifier, parameters, locals))
+    .distinctBy(_.id)
+}
+
+def usedIdentifiers(value: Expression): List[Identifier] = {
+  val assignmentDestination = value match {
+    case call: Call if call.name == "<operator>.assignment" => call.argument.headOption.map(_.id)
+    case _ => None
+  }
   value.ast.isIdentifier.l
     .filterNot(_.code.contains("NULL"))
-    .map(identifier => parameterFor(identifier, parameters))
-    .distinctBy(_.id)
+    .filterNot(identifier => assignmentDestination.contains(identifier.id))
+}
+
+def definedIdentifiers(value: Expression): List[Identifier] = value match {
+  case call: Call if call.name == "<operator>.assignment" =>
+    call.argument.headOption.toList.collect { case identifier: Identifier => identifier }
+  case _ => List.empty
+}
+
+def writtenFields(value: Expression): List[Call] = value match {
+  case assignment: Call if assignment.name == "<operator>.assignment" =>
+    assignment.argument.headOption.toList.collect {
+      case field: Call if field.name == "<operator>.indirectFieldAccess" => field
+    }
+  case _ => List.empty
+}
+
+def readFields(value: Expression): List[Call] = {
+  val writtenIds = writtenFields(value).map(_.id).toSet
+  value.ast.isCall.nameExact("<operator>.indirectFieldAccess").l
+    .filterNot(field => writtenIds.contains(field.id))
+}
+
+def definedDeclarations(
+  value: Expression,
+  parameters: List[MethodParameterIn],
+  locals: List[Local]
+): List[StoredNode] =
+  definedIdentifiers(value)
+    .map(identifier => declarationFor(identifier, parameters, locals))
 
 def fieldAccesses(
   value: Expression,
   parameters: List[MethodParameterIn],
+  locals: List[Local],
   declarations: List[TypeDecl]
 ): List[Obj] =
   value.ast.isCall.nameExact("<operator>.indirectFieldAccess").l.map { call =>
-    val (base, fieldName, ownerType, resultType) = directField(call, parameters, declarations)
+    val (base, fieldName, ownerType, resultType) =
+      directField(call, parameters, locals, declarations)
+    val write = value match {
+      case assignment: Call if assignment.name == "<operator>.assignment" =>
+        assignment.argument.headOption.exists(_.id == call.id)
+      case _ => false
+    }
     Obj(
       "base_symbol_id" -> Str(symbolId(base)),
       "field_name" -> Str(fieldName),
       "owner_type_id" -> Str(ownerType),
       "result_type_id" -> Str(resultType),
-      "access" -> Str("READ")
+      "access" -> Str(if (write) "WRITE" else "READ")
     )
   }
+
+def callKind(name: String): String = name match {
+  case "malloc" | "calloc" => "MALLOC"
+  case "free" => "FREE"
+  case _ => "NORMAL"
+}
+
+def callJson(
+  call: Call,
+  parameters: List[MethodParameterIn],
+  locals: List[Local]
+): Obj = {
+  val argumentSymbols = call.argument.l.flatMap { argument =>
+    argument.ast.isIdentifier.l
+      .filterNot(_.code.contains("NULL"))
+      .map(identifier => declarationFor(identifier, parameters, locals))
+  }.distinctBy(_.id)
+  Obj(
+    "name" -> Str(call.name),
+    "full_name" -> Str(call.methodFullName),
+    "kind" -> Str(callKind(call.name)),
+    "argument_symbol_ids" -> Arr.from(argumentSymbols.map(value => Str(symbolId(value))))
+  )
+}
+
+def allocationCall(value: Call): Option[Call] = {
+  if (value.name != "<operator>.assignment") None
+  else value.argument.l.lift(1).collect {
+    case call: Call if call.name == "malloc" || call.name == "calloc" => call
+  }
+}
+
+def supportedStructuredExpression(value: Expression): Boolean = value match {
+  case _: Identifier | _: Literal => true
+  case call: Call if call.name == "<operator>.indirectFieldAccess" =>
+    call.argument.l.size == 2 && call.argument.headOption.exists(_.isInstanceOf[Identifier])
+  case call: Call if call.name == "<operator>.equals" || call.name == "<operator>.notEquals" =>
+    val arguments = call.argument.l
+    arguments.size == 2 && arguments.forall(supportedStructuredExpression)
+  case _ => false
+}
+
+def hasDirectSymbolArgument(value: Call): Boolean = {
+  val arguments = value.argument.l
+  arguments.size == 1 && arguments.head.isInstanceOf[Identifier] &&
+    !arguments.head.code.contains("NULL")
+}
+
+def exportedKind(value: Call, targetId: Long): String = {
+  if (value.id == targetId) "TARGET"
+  else if (value.name == "<operator>.equals" || value.name == "<operator>.notEquals") "CONTROL"
+  else if (allocationCall(value).nonEmpty && value.argument.headOption.exists(_.isInstanceOf[Identifier]))
+    "ALLOCATION"
+  else if (value.name == "free" && hasDirectSymbolArgument(value)) "DEALLOCATION"
+  else if (value.name == "free") "OTHER"
+  else if (value.name == "<operator>.assignment") {
+    val arguments = value.argument.l
+    val supportedSource = arguments.lift(1).exists(supportedStructuredExpression)
+    arguments.headOption match {
+      case Some(_: Identifier) if supportedSource => "ASSIGNMENT"
+      case Some(field: Call)
+          if field.name == "<operator>.indirectFieldAccess" && supportedSource => "FIELD_WRITE"
+      case _ => "OTHER"
+    }
+  }
+  else if (value.name == "<operator>.indirectFieldAccess") "FIELD_READ"
+  else if (!value.name.startsWith("<operator>.")) "CALL"
+  else "OTHER"
+}
 
 def node(
   value: Expression,
   kind: String,
   sourceFile: String,
   parameters: List[MethodParameterIn],
+  locals: List[Local],
   declarations: List[TypeDecl]
 ): Obj = {
   val line = value.lineNumber.getOrElse(fail(s"node '${value.code}' has no source line"))
   val resultType = value match {
     case call: Call if call.name == "<operator>.indirectFieldAccess" =>
-      directField(call, parameters, declarations)._4
+      directField(call, parameters, locals, declarations)._4
     case _: Call if kind == "CONTROL" => "builtin:bool"
+    case call: Call if call.name == "<operator>.assignment" =>
+      call.argument.headOption match {
+        case Some(identifier: Identifier) =>
+          semanticTypeId(
+            declarationType(declarationFor(identifier, parameters, locals)),
+            declarations
+          )
+        case Some(field: Call) if field.name == "<operator>.indirectFieldAccess" =>
+          directField(field, parameters, locals, declarations)._4
+        case _ => semanticTypeId(call.typeFullName, declarations)
+      }
+    case call: Call => semanticTypeId(call.typeFullName, declarations)
     case _ => semanticTypeId("int", declarations)
   }
+  val targetCall = kind == "TARGET" && value.isInstanceOf[Call] &&
+    !value.asInstanceOf[Call].name.startsWith("<operator>.")
   Obj(
-    "id" -> Str(s"node:${value.id}"),
+    "id" -> Str(nodeId(value)),
     "kind" -> Str(kind),
     "code" -> Str(value.code),
     "type_id" -> Str(resultType),
     "location" -> location(sourceFile, line, value.columnNumber),
-    "definitions" -> Arr(),
-    "uses" -> Arr.from(usedParameters(value, parameters).map(parameter => symbol(parameter, declarations))),
-    "field_accesses" -> Arr.from(fieldAccesses(value, parameters, declarations)),
-    "expression" -> expression(value, parameters, declarations),
-    "call" -> Null
+    "definitions" -> Arr.from(
+      definedDeclarations(value, parameters, locals).map(value => symbol(value, declarations))
+    ),
+    "uses" -> Arr.from(
+      usedDeclarations(value, parameters, locals).map(value => symbol(value, declarations))
+    ),
+    "field_accesses" -> Arr.from(fieldAccesses(value, parameters, locals, declarations)),
+    "expression" -> (if (
+      kind == "ALLOCATION" || kind == "DEALLOCATION" || kind == "CALL" ||
+        kind == "OTHER" || targetCall
+    )
+      Null
+    else expression(value, parameters, locals, declarations)),
+    "call" -> (if (kind == "ALLOCATION")
+      callJson(allocationCall(value.asInstanceOf[Call]).get, parameters, locals)
+    else if (kind == "DEALLOCATION" || kind == "CALL")
+      callJson(value.asInstanceOf[Call], parameters, locals)
+    else if (targetCall)
+      callJson(value.asInstanceOf[Call], parameters, locals)
+    else Null)
   )
+}
+
+def localNode(
+  local: Local,
+  sourceFile: String,
+  declarations: List[TypeDecl]
+): Obj = Obj(
+  "id" -> Str(nodeId(local)),
+  "kind" -> Str("LOCAL"),
+  "code" -> Str(local.code),
+  "type_id" -> Str(semanticTypeId(local.typeFullName, declarations)),
+  "location" -> location(
+    sourceFile,
+    local.lineNumber.getOrElse(1),
+    local.columnNumber
+  ),
+  "definitions" -> Arr(symbol(local, declarations)),
+  "uses" -> Arr(),
+  "field_accesses" -> Arr(),
+  "expression" -> Null,
+  "call" -> Null
+)
+
+def reaches(
+  start: Long,
+  target: Long,
+  outgoing: Map[Long, List[Long]]
+): Boolean = {
+  val pending = scala.collection.mutable.ArrayDeque(start)
+  val visited = scala.collection.mutable.Set.empty[Long]
+  while (pending.nonEmpty) {
+    val current = pending.removeHead()
+    if (current == target) return true
+    if (visited.add(current)) pending.appendAll(outgoing.getOrElse(current, List.empty))
+  }
+  false
+}
+
+def nearestOperations(
+  start: Long,
+  operationIds: Set[Long],
+  outgoing: Map[Long, List[Long]]
+): Set[Long] = {
+  val pending = scala.collection.mutable.ArrayDeque(start)
+  val visited = scala.collection.mutable.Set.empty[Long]
+  val result = scala.collection.mutable.Set.empty[Long]
+  while (pending.nonEmpty) {
+    val current = pending.removeHead()
+    if (operationIds.contains(current)) result.add(current)
+    else if (visited.add(current)) pending.appendAll(outgoing.getOrElse(current, List.empty))
+  }
+  result.toSet
 }
 
 def fieldKind(typeName: String): String =
@@ -253,6 +488,7 @@ def fieldJson(
     fail(s"expected one internal method '$functionName', found ${methods.size}")
   val method = methods.head
   val parameters = method.parameter.l.sortBy(_.order)
+  val methodLocals = method.local.l
   val declarations = cpg.typeDecl.filter(_.filename == method.filename).l
 
   val targetCandidates = method.ast.isCall.l.filter { call =>
@@ -261,7 +497,9 @@ def fieldJson(
   }
   if (targetCandidates.isEmpty)
     fail(s"no call expression at $sourceFile:$targetLine:${if (targetColumn == 0) "*" else targetColumn}")
-  val target = targetCandidates.sortBy(call => (call.columnNumber.getOrElse(Int.MaxValue), call.id)).head
+  if (targetCandidates.size > 1)
+    fail(s"ambiguous target at $sourceFile:$targetLine:${if (targetColumn == 0) "*" else targetColumn}: ${targetCandidates.size} call expressions")
+  val target = targetCandidates.head
 
   val canonicalDeclarations = declarations
     .filter(hasFields)
@@ -269,22 +507,171 @@ def fieldJson(
     .distinctBy(_.id)
     .sortBy(declaration => (declaration.lineNumber.getOrElse(Int.MaxValue), declaration.id))
 
-  val enclosingControls = method.ast.isControlStructure.l.flatMap { control =>
-    val trueCalls = control.whenTrue.ast.isCall.id.toSet
-    val falseCalls = control.whenFalse.ast.isCall.id.toSet
-    if (trueCalls.contains(target.id)) Some((control, "TRUE"))
-    else if (falseCalls.contains(target.id)) Some((control, "FALSE"))
-    else None
-  }.sortBy(_._1.lineNumber.getOrElse(Int.MaxValue))
-
-  val conditions = enclosingControls.map { case (control, _) =>
+  val controls = method.ast.isControlStructure.l
+  val conditionsByControl = controls.map { control =>
     control.condition.isCall.headOption.getOrElse(
       fail(s"control structure '${control.code}' has no call condition")
     )
   }
-  val sliceNodes =
-    conditions.map(condition => node(condition, "CONTROL", sourceFile, parameters, declarations)) :+
-      node(target, "TARGET", sourceFile, parameters, declarations)
+  val controlByCondition = controls.zip(conditionsByControl).map { case (control, condition) =>
+    condition.id -> control
+  }.toMap
+
+  val graphNodes = (method.ast.l ++ List(method.methodReturn)).distinctBy(_.id)
+  val cfgOutgoing = graphNodes.map { current =>
+    current.id -> current.out("CFG").id.l.filter(id => graphNodes.exists(_.id == id))
+  }.toMap
+  val reachingDefOutgoing = graphNodes.map { current =>
+    current.id -> current.out("REACHING_DEF").id.l.filter(id => graphNodes.exists(_.id == id))
+  }.toMap
+  val controlDependencyOutgoing = graphNodes.map { current =>
+    current.id -> current.out("CDG").id.l.filter(id => graphNodes.exists(_.id == id))
+  }.toMap
+
+  val conditionIds = conditionsByControl.map(_.id).toSet
+  val targetReachingOperations = method.ast.isCall.l.filter { call =>
+    val topLevel = !call.astParent.isCall
+    call.id == target.id || (topLevel && !conditionIds.contains(call.id))
+  }.filter(call => reaches(method.id, call.id, cfgOutgoing))
+    .filter(call => reaches(call.id, target.id, cfgOutgoing))
+  val relevantConditions = conditionsByControl
+    .filter(call => reaches(method.id, call.id, cfgOutgoing))
+    .filter(call => reaches(call.id, target.id, cfgOutgoing))
+    .filter { condition =>
+      targetReachingOperations.exists(operation =>
+        reaches(condition.id, operation.id, controlDependencyOutgoing)
+      )
+    }
+  val operations = (targetReachingOperations ++ relevantConditions)
+    .distinctBy(_.id)
+  if (!operations.exists(_.id == target.id))
+    fail(s"target '${target.code}' is not CFG-reachable from method entry")
+  val operationIds = operations.map(_.id).toSet
+
+  val relevantLocals = operations
+    .flatMap(operation => operation.ast.isIdentifier.l)
+    .filterNot(_.code.contains("NULL"))
+    .flatMap(_.refsTo.l.collect { case local: Local => local })
+    .distinctBy(_.id)
+  val sliceNodes = relevantLocals
+    .sortBy(local => (local.lineNumber.getOrElse(Int.MaxValue), local.id))
+    .map(local => localNode(local, sourceFile, declarations)) ++
+    operations
+      .sortBy(operation => (
+        operation.lineNumber.getOrElse(Int.MaxValue),
+        operation.columnNumber.getOrElse(Int.MaxValue),
+        operation.id
+      ))
+      .map { operation =>
+        node(
+          operation,
+          exportedKind(operation, target.id),
+          sourceFile,
+          parameters,
+          methodLocals,
+          declarations
+        )
+      }
+
+  val cfgEdges = operations.flatMap { operation =>
+    cfgOutgoing.getOrElse(operation.id, List.empty).flatMap { successor =>
+      nearestOperations(successor, operationIds, cfgOutgoing).map { nextOperation =>
+        val branch = controlByCondition.get(operation.id) match {
+          case Some(control) =>
+            val trueIds = control.whenTrue.ast.id.toSet
+            if (trueIds.contains(successor)) "TRUE" else "FALSE"
+          case None => "NONE"
+        }
+        (operation.id, nextOperation, branch)
+      }
+    }
+  }.distinct
+
+  val conditionBranches = conditionsByControl.map { condition =>
+    val targetSuccessors = cfgOutgoing.getOrElse(condition.id, List.empty)
+      .filter(successor => reaches(successor, target.id, cfgOutgoing))
+    val branches = targetSuccessors.map { successor =>
+      val trueIds = controlByCondition(condition.id).whenTrue.ast.id.toSet
+      if (trueIds.contains(successor)) "TRUE" else "FALSE"
+    }.distinct
+    condition.id -> (if (branches.size == 1) branches.head else "UNKNOWN")
+  }.toMap
+
+  val controlEdges = operations.filter(operation => conditionIds.contains(operation.id)).flatMap {
+    condition =>
+      val controlledIds = condition.out("CDG").id.toSet
+      operations.filterNot(_.id == condition.id).filter { operation =>
+        operation.ast.id.toSet.exists(controlledIds.contains)
+      }.map(operation => (condition.id, operation.id, conditionBranches(condition.id)))
+  }.distinct
+
+  val operationUses = operations.map { operation =>
+    operation.id -> usedIdentifiers(operation).map { identifier =>
+      identifier -> declarationFor(identifier, parameters, methodLocals)
+    }
+  }.toMap
+  val operationDefinitions = operations.map { operation =>
+    operation.id -> definedIdentifiers(operation).map { identifier =>
+      identifier -> declarationFor(identifier, parameters, methodLocals)
+    }
+  }.toMap
+  val dataEdges = operations.flatMap { producer =>
+    operationDefinitions(producer.id).flatMap { case (definition, declaration) =>
+      operations.filterNot(_.id == producer.id).flatMap { consumer =>
+        val matchingUses = operationUses(consumer.id).filter(_._2.id == declaration.id)
+        if (matchingUses.exists { case (use, _) =>
+          reaches(definition.id, use.id, reachingDefOutgoing)
+        }) Some((producer.id, consumer.id, symbolId(declaration)))
+        else None
+      }
+    }
+  }.distinct
+  val fieldDataEdges = operations.flatMap { producer =>
+    writtenFields(producer).flatMap { definition =>
+      val (base, fieldName, _, _) = directField(
+        definition, parameters, methodLocals, declarations
+      )
+      operations.filterNot(_.id == producer.id).flatMap { consumer =>
+        val matchingReads = readFields(consumer).filter { read =>
+          val (readBase, readField, _, _) = directField(
+            read, parameters, methodLocals, declarations
+          )
+          readBase.id == base.id && readField == fieldName
+        }
+        if (matchingReads.exists(read => reaches(
+          definition.id, read.id, reachingDefOutgoing
+        ))) Some((producer.id, consumer.id, symbolId(base)))
+        else None
+      }
+    }
+  }.distinct
+
+  val edges =
+    cfgEdges.map { case (source, destination, branch) =>
+      Obj(
+        "source_id" -> Str(s"node:$source"),
+        "target_id" -> Str(s"node:$destination"),
+        "kind" -> Str("CFG"),
+        "branch" -> Str(branch)
+      )
+    } ++
+    controlEdges.map { case (source, destination, branch) =>
+      Obj(
+        "source_id" -> Str(s"node:$source"),
+        "target_id" -> Str(s"node:$destination"),
+        "kind" -> Str("CONTROL"),
+        "branch" -> Str(branch)
+      )
+    } ++
+    (dataEdges ++ fieldDataEdges).distinct.map { case (source, destination, usedSymbol) =>
+      Obj(
+        "source_id" -> Str(s"node:$source"),
+        "target_id" -> Str(s"node:$destination"),
+        "kind" -> Str("DATA"),
+        "branch" -> Str("NONE"),
+        "symbol_id" -> Str(usedSymbol)
+      )
+    }
 
   val types = canonicalDeclarations.map { declaration =>
     val typeLine = declaration.lineNumber.getOrElse(1)
@@ -329,7 +716,7 @@ def fieldJson(
     "target" -> Obj(
       "function" -> Str(functionName),
       "location" -> targetLocation,
-      "node_id" -> Str(s"node:${target.id}")
+      "node_id" -> Str(nodeId(target))
     ),
     "method" -> Obj(
       "id" -> Str(s"method:${method.id}"),
@@ -358,14 +745,7 @@ def fieldJson(
     ),
     "types" -> Arr.from(types),
     "nodes" -> Arr.from(sliceNodes),
-    "edges" -> Arr.from(enclosingControls.zip(conditions).map { case ((_, branch), condition) =>
-      Obj(
-        "source_id" -> Str(s"node:${condition.id}"),
-        "target_id" -> Str(s"node:${target.id}"),
-        "kind" -> Str("CONTROL"),
-        "branch" -> Str(branch)
-      )
-    })
+    "edges" -> Arr.from(edges)
   )
 
   Files.writeString(Paths.get(outputFile), ujson.write(result, indent = 2))
