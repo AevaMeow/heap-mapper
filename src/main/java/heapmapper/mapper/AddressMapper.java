@@ -57,6 +57,8 @@ public final class AddressMapper {
         for (int index = 0; index < operations.size(); index++) {
             try {
                 evalOperation(operations.get(index));
+            } catch (InfeasiblePathException infeasible) {
+                throw infeasible.atOperation(index);
             } catch (PathViolationException violation) {
                 resultStatus = ResultStatus.VIOLATION;
                 violationKind = violation.kind();

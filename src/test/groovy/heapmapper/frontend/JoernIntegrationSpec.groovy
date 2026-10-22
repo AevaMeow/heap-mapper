@@ -10,7 +10,10 @@ import heapmapper.extractor.CpgPathExtractor
 import heapmapper.extractor.CpgStructureExtractor
 import heapmapper.extractor.CpgToPathTranslator
 import heapmapper.extractor.OperationPhase
-import heapmapper.mapper.AddressMapper
+import heapmapper.extractor.UnsupportedCpgTranslationException
+import heapmapper.generator.GeneratedTestData
+import heapmapper.generator.GeneratedTestDataGenerator
+import heapmapper.generator.TestDataGenerationResult
 import heapmapper.model.FieldModel
 import heapmapper.model.PathOperation
 import heapmapper.model.ResultStatus
@@ -81,6 +84,7 @@ class JoernIntegrationSpec extends Specification {
         def path = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
             path, structure, entryPointerSymbolId(slice, path))
+        def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -148,11 +152,20 @@ class JoernIntegrationSpec extends Specification {
         }*.operationIndex() == [0]
 
         and: "backend analysis observes runtime free before the target, not an initial free"
-        def mapping = new AddressMapper("head", "inspect", structure)
-            .processPath(translated.document().operations())
+        generation instanceof TestDataGenerationResult.Success
+        def generated = ((TestDataGenerationResult.Success) generation).testData()
+        def mapping = ((TestDataGenerationResult.Success) generation).mapping()
         mapping.status() == ResultStatus.VIOLATION
         mapping.violationKind() == ViolationKind.USE_AFTER_FREE
         mapping.terminalOperationIndex() == 5
+        generated.objects()*.id() == ["object_1", "object_2"]
+        ((GeneratedTestData.ObjectReference) generated.root()).objectId() == "object_1"
+        ((GeneratedTestData.ObjectReference) generated.objects()[0]
+            .pointerFields()["next"]).objectId() == "object_2"
+        generated.objects()[1].scalarFields()["value"].value() == 42
+        generated.metadata().replayStatus() == ResultStatus.VIOLATION
+        generated.metadata().witnessPseudoAddresses().keySet() ==
+            ["object_1", "object_2"] as Set
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
@@ -174,8 +187,7 @@ class JoernIntegrationSpec extends Specification {
         def extracted = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
             extracted, structure, entryPointerSymbolId(slice, extracted))
-        def mapping = new AddressMapper("head", "inspect_guarded", structure)
-            .processPath(translated.document().operations())
+        def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -195,10 +207,130 @@ class JoernIntegrationSpec extends Specification {
         translated.provenance()*.location()*.line() == [10, 13, 16, 19]
 
         and:
+        generation instanceof TestDataGenerationResult.Success
+        def generated = ((TestDataGenerationResult.Success) generation).testData()
+        def mapping = ((TestDataGenerationResult.Success) generation).mapping()
         mapping.status() == ResultStatus.SAFE
         mapping.env()["head"] != null
         mapping.pointerLinks()[mapping.env()["head"]]["next"] != null
         mapping.numericValues()[mapping.env()["head"]]["value"] == 7
+        generated.objects()*.id() == ["object_1", "object_2"]
+        generated.objects()[0].scalarFields()["value"].value() == 7
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "materializes a concrete two-object chain from a real source path"() {
+        given:
+        def source = Path.of("examples/source/guarded_chain.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_chain",
+            new SourceLocation(source.toString(), 20, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            extracted, structure, entryPointerSymbolId(slice, extracted))
+        def generation = new GeneratedTestDataGenerator().generate(translated)
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        generation instanceof TestDataGenerationResult.Success
+        def success = (TestDataGenerationResult.Success) generation
+        success.mapping().status() == ResultStatus.SAFE
+        success.testData().objects()*.id() == ["object_1", "object_2"]
+        def root = success.testData().objects()[0]
+        def second = success.testData().objects()[1]
+        ((GeneratedTestData.ObjectReference) root.pointerFields()["next"]).objectId() ==
+            "object_2"
+        second.scalarFields()["value"].value() == 42
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "reports UNSAT for a contradictory real source path"() {
+        given:
+        def source = Path.of("examples/source/unsat_cell.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_unsat",
+            new SourceLocation(source.toString(), 16, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            extracted, structure, entryPointerSymbolId(slice, extracted))
+        def generation = new GeneratedTestDataGenerator().generate(translated)
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        generation instanceof TestDataGenerationResult.Failure
+        generation.status() == TestDataGenerationResult.Status.UNSAT
+        generation.reasonCode() == "INFEASIBLE_PATH"
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "rejects a real runtime field store before heap materialization"() {
+        given:
+        def source = Path.of("examples/source/runtime_store_cell.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_store",
+            new SourceLocation(source.toString(), 15, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        new CpgToPathTranslator().translate(
+            extracted, structure, entryPointerSymbolId(slice, extracted))
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() ==
+            UnsupportedCpgTranslationException.Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "rejects a real runtime allocation before heap materialization"() {
+        given:
+        def source = Path.of("examples/source/runtime_alloc_cell.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_alloc",
+            new SourceLocation(source.toString(), 15, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        new CpgToPathTranslator().translate(
+            extracted, structure, entryPointerSymbolId(slice, extracted))
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == UnsupportedCpgTranslationException.Reason.UNSUPPORTED_MEMORY_OPERATION
     }
 
     private static String entryPointerSymbolId(def slice, def path) {

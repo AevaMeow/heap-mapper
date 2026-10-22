@@ -32,15 +32,20 @@ public final class MappingResult {
             ViolationKind violationKind,
             String diagnostic,
             Integer terminalOperationIndex) {
-        this.memory = Collections.unmodifiableMap(new HashMap<>(memory));
-        this.env = Collections.unmodifiableMap(new LinkedHashMap<>(env));
-        this.values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
-        this.nodeStates = Collections.unmodifiableMap(new HashMap<>(nodeStates));
-        this.inputAddresses = Collections.unmodifiableSet(new HashSet<>(inputAddresses));
-        this.constraints = Collections.unmodifiableList(new ArrayList<>(constraints));
-        this.targetFunction = targetFunction;
-        this.rootVariable = rootVariable;
-        this.structure = structure;
+        Objects.requireNonNull(memory, "memory");
+        var memoryCopy = new HashMap<Integer, Map<String, Integer>>();
+        memory.forEach((address, fields) -> memoryCopy.put(
+                Objects.requireNonNull(address, "memory address"),
+                copyPointerFields(fields)));
+        this.memory = Collections.unmodifiableMap(memoryCopy);
+        this.env = Collections.unmodifiableMap(copyEnvironment(env));
+        this.values = Collections.unmodifiableMap(copyValues(values));
+        this.nodeStates = Collections.unmodifiableMap(copyNodeStates(nodeStates));
+        this.inputAddresses = Collections.unmodifiableSet(copyAddresses(inputAddresses));
+        this.constraints = Collections.unmodifiableList(copyConstraints(constraints));
+        this.targetFunction = Objects.requireNonNull(targetFunction, "target function");
+        this.rootVariable = Objects.requireNonNull(rootVariable, "root variable");
+        this.structure = Objects.requireNonNull(structure, "structure");
         this.status = Objects.requireNonNull(status, "status");
         this.violationKind = violationKind;
         this.diagnostic = diagnostic == null ? "" : diagnostic;
@@ -82,5 +87,55 @@ public final class MappingResult {
             }
         }
         return grouped;
+    }
+
+    private static Map<String, Integer> copyPointerFields(Map<String, Integer> fields) {
+        Objects.requireNonNull(fields, "memory fields");
+        var copy = new HashMap<String, Integer>();
+        fields.forEach((field, target) -> copy.put(
+                Objects.requireNonNull(field, "memory field name"), target));
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static Map<String, Integer> copyEnvironment(Map<String, Integer> env) {
+        Objects.requireNonNull(env, "environment");
+        var copy = new LinkedHashMap<String, Integer>();
+        env.forEach((name, address) -> copy.put(
+                Objects.requireNonNull(name, "environment variable"), address));
+        return copy;
+    }
+
+    private static Map<FieldKey, Integer> copyValues(Map<FieldKey, Integer> values) {
+        Objects.requireNonNull(values, "scalar values");
+        var copy = new LinkedHashMap<FieldKey, Integer>();
+        values.forEach((field, value) -> copy.put(
+                Objects.requireNonNull(field, "scalar field key"),
+                Objects.requireNonNull(value, "scalar field value")));
+        return copy;
+    }
+
+    private static Map<Integer, String> copyNodeStates(Map<Integer, String> states) {
+        Objects.requireNonNull(states, "node states");
+        var copy = new HashMap<Integer, String>();
+        states.forEach((address, state) -> copy.put(
+                Objects.requireNonNull(address, "node-state address"),
+                Objects.requireNonNull(state, "node state")));
+        return copy;
+    }
+
+    private static Set<Integer> copyAddresses(Set<Integer> addresses) {
+        Objects.requireNonNull(addresses, "input addresses");
+        var copy = new HashSet<Integer>();
+        addresses.forEach(address -> copy.add(
+                Objects.requireNonNull(address, "input address")));
+        return copy;
+    }
+
+    private static List<String> copyConstraints(List<String> constraints) {
+        Objects.requireNonNull(constraints, "constraints");
+        var copy = new ArrayList<String>();
+        constraints.forEach(constraint -> copy.add(
+                Objects.requireNonNull(constraint, "constraint")));
+        return copy;
     }
 }

@@ -1,0 +1,530 @@
+package heapmapper.generator;
+
+import heapmapper.extractor.ExtractedPath;
+import heapmapper.extractor.OperationPhase;
+import heapmapper.model.FieldModel;
+import heapmapper.model.MappingResult;
+import heapmapper.model.PathOperation;
+import heapmapper.model.ResultStatus;
+import heapmapper.model.ViolationKind;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import static heapmapper.generator.GeneratedTestData.ValueOrigin.BACKEND_WITNESS;
+import static heapmapper.generator.GeneratedTestDataException.Reason;
+
+/** Independently checks a generated object graph and evaluates its supported path. */
+public final class GeneratedTestDataValidator {
+
+    private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Pattern INTEGER = Pattern.compile("[+-]?\\d+");
+    private static final Pattern FIELD = Pattern.compile(
+            "(?<base>[A-Za-z_][A-Za-z0-9_]*)\\.(?<field>[A-Za-z_][A-Za-z0-9_]*)");
+    private static final Pattern CONSTRAINT = Pattern.compile(
+            "(?<left>.+?)\\s*(?<operator>==|!=)\\s*(?<right>.+?)");
+
+    public void validate(
+            GeneratedTestData data,
+            ExtractedPath path,
+            MappingResult mapping) {
+        Objects.requireNonNull(data, "generated test data");
+        Objects.requireNonNull(path, "extracted path");
+        Objects.requireNonNull(mapping, "address mapper result");
+        Map<String, GeneratedTestData.HeapObject> objects = validateStructure(data);
+        validateMetadata(data, path, mapping, objects);
+        validateConstraints(data, path, mapping, objects);
+    }
+
+    public Map<String, GeneratedTestData.HeapObject> validateStructure(
+            GeneratedTestData data) {
+        Objects.requireNonNull(data, "generated test data");
+        var objects = new LinkedHashMap<String, GeneratedTestData.HeapObject>();
+        Set<String> scalarFields = fieldNames(data.structure().integerFields());
+        Set<String> pointerFields = fieldNames(data.structure().pointerFields());
+        for (GeneratedTestData.HeapObject object : data.objects()) {
+            if (objects.putIfAbsent(object.id(), object) != null) {
+                throw invalid(Reason.INCONSISTENT_OBJECT_IDENTITY,
+                        "duplicate generated object id " + object.id(), null, null);
+            }
+            if (!data.structure().name().equals(object.structureType())) {
+                throw invalid(Reason.STRUCTURE_MISMATCH,
+                        "object " + object.id() + " has incompatible type "
+                                + object.structureType(), null, null);
+            }
+            if (!object.scalarFields().keySet().equals(scalarFields)
+                    || !object.pointerFields().keySet().equals(pointerFields)) {
+                throw invalid(Reason.INCOMPLETE_INITIAL_STATE,
+                        "object " + object.id() + " does not initialize every declared field",
+                        null, null);
+            }
+        }
+        for (GeneratedTestData.HeapObject object : data.objects()) {
+            for (GeneratedTestData.PointerValue pointer : object.pointerFields().values()) {
+                if (pointer instanceof GeneratedTestData.ObjectReference reference
+                        && !objects.containsKey(reference.objectId())) {
+                    throw invalid(Reason.DANGLING_INPUT_REFERENCE,
+                            "object " + object.id() + " references missing object "
+                                    + reference.objectId(), null, null);
+                }
+            }
+        }
+
+        Set<String> reachable = reachableObjects(data.root(), objects);
+        if (!reachable.equals(objects.keySet())) {
+            Set<String> unreachable = new LinkedHashSet<>(objects.keySet());
+            unreachable.removeAll(reachable);
+            throw invalid(Reason.UNREACHABLE_INPUT_OBJECT,
+                    "generated objects are unreachable from root: " + unreachable,
+                    null, null);
+        }
+        return Map.copyOf(objects);
+    }
+
+    private static void validateMetadata(
+            GeneratedTestData data,
+            ExtractedPath path,
+            MappingResult mapping,
+            Map<String, GeneratedTestData.HeapObject> objects) {
+        if (!data.structure().equals(path.document().structure())
+                || !data.structure().equals(mapping.structure())
+                || !data.rootVariable().equals(path.document().entryPointer())
+                || !data.rootVariable().equals(mapping.rootVariable())
+                || !data.targetFunction().equals(path.document().targetFunction())
+                || !data.targetFunction().equals(mapping.targetFunction())) {
+            throw invalid(Reason.STRUCTURE_MISMATCH,
+                    "generated model, path, and backend contracts differ", null, null);
+        }
+        GeneratedTestData.GenerationMetadata metadata = data.metadata();
+        if (metadata.replayStatus() != mapping.status()
+                || metadata.replayViolationKind() != mapping.violationKind()
+                || !Objects.equals(metadata.terminalOperationIndex(),
+                        mapping.terminalOperationIndex())
+                || !metadata.operationProvenance().equals(path.provenance())) {
+            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                    "generation metadata differs from backend replay", null, null);
+        }
+        if (!metadata.witnessPseudoAddresses().keySet().equals(objects.keySet())
+                || new HashSet<>(metadata.witnessPseudoAddresses().values()).size()
+                        != metadata.witnessPseudoAddresses().size()
+                || !new HashSet<>(metadata.witnessPseudoAddresses().values())
+                        .equals(mapping.inputAddresses())) {
+            throw invalid(Reason.INCONSISTENT_OBJECT_IDENTITY,
+                    "logical object identities do not map one-to-one to input addresses",
+                    null, null);
+        }
+        if (!expectedConstraints(path).equals(mapping.constraints())) {
+            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                    "backend constraint trace differs from translated path", null, null);
+        }
+    }
+
+    private static void validateConstraints(
+            GeneratedTestData data,
+            ExtractedPath path,
+            MappingResult mapping,
+            Map<String, GeneratedTestData.HeapObject> objects) {
+        var variables = new LinkedHashMap<String, GeneratedTestData.PointerValue>();
+        variables.put(data.rootVariable(), data.root());
+        var freed = new HashSet<String>();
+        ReplayViolation observed = null;
+
+        for (int index = 0; index < path.document().operations().size(); index++) {
+            PathOperation operation = path.document().operations().get(index);
+            try {
+                switch (operation) {
+                    case PathOperation.Constraint(var expression) -> evaluateConstraint(
+                            expression, variables, freed, objects, data, path, index);
+                    case PathOperation.Assign(var lhs, var rhs) -> {
+                        if (!NAME.matcher(lhs).matches()) {
+                            throw unsupported(Reason.RUNTIME_FIELD_STORE_UNSUPPORTED,
+                                    "validator cannot replay a runtime field store", path, index);
+                        }
+                        GeneratedTestData.PointerValue value = evaluatePointer(
+                                parseTerm(rhs), true, variables, freed, objects,
+                                data, path, index);
+                        variables.put(lhs, value);
+                    }
+                    case PathOperation.Free(var variable) -> free(
+                            variable, variables, freed, path, index);
+                    case PathOperation.Deref(var expression) -> dereference(
+                            expression, variables, freed, objects, data, path, index);
+                    case PathOperation.Malloc ignored -> throw unsupported(
+                            Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                            "validator cannot replay runtime allocation", path, index);
+                }
+            } catch (ReplayViolation violation) {
+                observed = violation;
+                if (path.provenance().get(index).phase() != OperationPhase.TARGET_OPERATION) {
+                    throw invalid(Reason.CONSTRAINT_VALIDATION_FAILED,
+                            "concrete replay fails before target: " + violation.getMessage(),
+                            path, index);
+                }
+                break;
+            }
+        }
+
+        if (observed == null && mapping.status() != ResultStatus.SAFE) {
+            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                    "concrete replay does not reproduce backend violation", path, null);
+        }
+        if (observed != null
+                && (mapping.status() != ResultStatus.VIOLATION
+                        || observed.kind != mapping.violationKind()
+                        || observed.operationIndex != mapping.terminalOperationIndex())) {
+            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                    "concrete replay violation differs from backend result", path,
+                    observed.operationIndex);
+        }
+        validateTerminalStates(freed, data, mapping, path);
+        validateEnvironment(variables, data, mapping, path);
+    }
+
+    private static void validateTerminalStates(
+            Set<String> freed,
+            GeneratedTestData data,
+            MappingResult mapping,
+            ExtractedPath path) {
+        for (Map.Entry<String, Integer> entry
+                : data.metadata().witnessPseudoAddresses().entrySet()) {
+            String expected = freed.contains(entry.getKey()) ? "freed" : "allocated";
+            if (!expected.equals(mapping.nodeStates().get(entry.getValue()))) {
+                throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                        "terminal object lifetime differs from concrete replay for "
+                                + entry.getKey(), path, null);
+            }
+        }
+    }
+
+    private static void evaluateConstraint(
+            String expression,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            GeneratedTestData data,
+            ExtractedPath path,
+            int index) {
+        String normalized = normalize(expression);
+        var match = CONSTRAINT.matcher(normalized);
+        if (!match.matches()) {
+            throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                    "unsupported constraint expression " + expression, path, index);
+        }
+        Term left = parseTerm(match.group("left"));
+        Term right = parseTerm(match.group("right"));
+        String operator = match.group("operator");
+        boolean numeric = left instanceof IntTerm || right instanceof IntTerm;
+        if (numeric) {
+            if (!"==".equals(operator)) {
+                throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                        "numeric disequality is unsupported", path, index);
+            }
+            FieldTerm field = left instanceof FieldTerm value
+                    ? value : right instanceof FieldTerm value ? value : null;
+            IntTerm literal = left instanceof IntTerm value
+                    ? value : right instanceof IntTerm value ? value : null;
+            if (field == null || literal == null) {
+                throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                        "numeric constraint requires one field and one integer", path, index);
+            }
+            GeneratedTestData.ScalarValue actual = evaluateScalar(
+                    field, variables, freed, objects, data, path, index);
+            if (actual.origin() != BACKEND_WITNESS) {
+                throw invalid(Reason.MISSING_REQUIRED_SCALAR_VALUE,
+                        "required scalar field has no backend witness value", path, index);
+            }
+            if (actual.value() != literal.value) {
+                throw invalid(Reason.CONSTRAINT_VALIDATION_FAILED,
+                        "generated scalar value violates " + normalized, path, index);
+            }
+            return;
+        }
+
+        GeneratedTestData.PointerValue leftValue = evaluatePointer(
+                left, true, variables, freed, objects, data, path, index);
+        GeneratedTestData.PointerValue rightValue = evaluatePointer(
+                right, true, variables, freed, objects, data, path, index);
+        boolean equal = samePointer(leftValue, rightValue);
+        if (("==".equals(operator) && !equal) || ("!=".equals(operator) && equal)) {
+            throw invalid(Reason.CONSTRAINT_VALIDATION_FAILED,
+                    "generated pointer values violate " + normalized, path, index);
+        }
+    }
+
+    private static GeneratedTestData.PointerValue evaluatePointer(
+            Term term,
+            boolean required,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            GeneratedTestData data,
+            ExtractedPath path,
+            int index) {
+        return switch (term) {
+            case NullTerm ignored -> new GeneratedTestData.NullPointer(BACKEND_WITNESS);
+            case VarTerm(var name) -> {
+                GeneratedTestData.PointerValue value = variables.get(name);
+                if (value == null) {
+                    throw invalid(Reason.MISSING_POINTER_RELATION,
+                            "runtime variable has no concrete pointer value: " + name,
+                            path, index);
+                }
+                yield value;
+            }
+            case FieldTerm(var base, var field) -> {
+                data.structure().requirePointerField(field);
+                GeneratedTestData.HeapObject object = requireLiveObject(
+                        base, variables, freed, objects, path, index);
+                GeneratedTestData.PointerValue value = object.pointerFields().get(field);
+                if (required && value.origin() != BACKEND_WITNESS) {
+                    throw invalid(Reason.MISSING_POINTER_RELATION,
+                            "required pointer field has no backend witness relation: "
+                                    + base + "." + field, path, index);
+                }
+                yield value;
+            }
+            case IntTerm ignored -> throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                    "integer cannot be evaluated as a pointer", path, index);
+        };
+    }
+
+    private static GeneratedTestData.ScalarValue evaluateScalar(
+            FieldTerm term,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            GeneratedTestData data,
+            ExtractedPath path,
+            int index) {
+        data.structure().requireIntegerField(term.field);
+        GeneratedTestData.HeapObject object = requireLiveObject(
+                term.base, variables, freed, objects, path, index);
+        return object.scalarFields().get(term.field);
+    }
+
+    private static GeneratedTestData.HeapObject requireLiveObject(
+            String variable,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            ExtractedPath path,
+            int index) {
+        GeneratedTestData.PointerValue pointer = variables.get(variable);
+        if (pointer == null) {
+            throw invalid(Reason.MISSING_POINTER_RELATION,
+                    "runtime variable has no concrete pointer value: " + variable,
+                    path, index);
+        }
+        if (pointer instanceof GeneratedTestData.NullPointer) {
+            throw new ReplayViolation(ViolationKind.NULL_DEREFERENCE, index,
+                    "dereference of NULL pointer " + variable);
+        }
+        String objectId = ((GeneratedTestData.ObjectReference) pointer).objectId();
+        if (freed.contains(objectId)) {
+            throw new ReplayViolation(ViolationKind.USE_AFTER_FREE, index,
+                    "dereference after free of pointer " + variable);
+        }
+        GeneratedTestData.HeapObject object = objects.get(objectId);
+        if (object == null) {
+            throw invalid(Reason.DANGLING_INPUT_REFERENCE,
+                    "pointer references missing object " + objectId, path, index);
+        }
+        return object;
+    }
+
+    private static void free(
+            String variable,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            ExtractedPath path,
+            int index) {
+        GeneratedTestData.PointerValue pointer = variables.get(variable);
+        if (pointer == null) {
+            throw invalid(Reason.MISSING_POINTER_RELATION,
+                    "free argument has no concrete pointer value: " + variable, path, index);
+        }
+        if (pointer instanceof GeneratedTestData.NullPointer) return;
+        String objectId = ((GeneratedTestData.ObjectReference) pointer).objectId();
+        if (!freed.add(objectId)) {
+            throw new ReplayViolation(ViolationKind.DOUBLE_FREE, index,
+                    "double free of pointer " + variable);
+        }
+    }
+
+    private static void dereference(
+            String expression,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            GeneratedTestData data,
+            ExtractedPath path,
+            int index) {
+        Term term = parseTerm(expression);
+        if (!(term instanceof FieldTerm field)) {
+            throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                    "deref requires a one-level field expression", path, index);
+        }
+        data.structure().requireField(field.field);
+        requireLiveObject(field.base, variables, freed, objects, path, index);
+    }
+
+    private static void validateEnvironment(
+            Map<String, GeneratedTestData.PointerValue> variables,
+            GeneratedTestData data,
+            MappingResult mapping,
+            ExtractedPath path) {
+        var addressToObject = new HashMap<Integer, String>();
+        data.metadata().witnessPseudoAddresses().forEach(
+                (objectId, address) -> addressToObject.put(address, objectId));
+        if (!variables.keySet().equals(mapping.env().keySet())) {
+            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                    "concrete replay variables differ from backend environment", path, null);
+        }
+        for (Map.Entry<String, Integer> entry : mapping.env().entrySet()) {
+            GeneratedTestData.PointerValue actual = variables.get(entry.getKey());
+            Integer address = entry.getValue();
+            boolean matches = address == null
+                    ? actual instanceof GeneratedTestData.NullPointer
+                    : actual instanceof GeneratedTestData.ObjectReference reference
+                            && Objects.equals(reference.objectId(), addressToObject.get(address));
+            if (!matches) {
+                throw invalid(Reason.INCONSISTENT_OBJECT_IDENTITY,
+                        "concrete variable identity differs from backend for " + entry.getKey(),
+                        path, null);
+            }
+        }
+    }
+
+    private static Set<String> reachableObjects(
+            GeneratedTestData.PointerValue root,
+            Map<String, GeneratedTestData.HeapObject> objects) {
+        var result = new LinkedHashSet<String>();
+        if (!(root instanceof GeneratedTestData.ObjectReference reference)) return result;
+        var queue = new ArrayDeque<String>();
+        queue.add(reference.objectId());
+        while (!queue.isEmpty()) {
+            String objectId = queue.removeFirst();
+            if (!result.add(objectId)) continue;
+            GeneratedTestData.HeapObject object = objects.get(objectId);
+            if (object == null) {
+                throw invalid(Reason.DANGLING_INPUT_REFERENCE,
+                        "root graph references missing object " + objectId, null, null);
+            }
+            object.pointerFields().values().forEach(pointer -> {
+                if (pointer instanceof GeneratedTestData.ObjectReference child) {
+                    queue.addLast(child.objectId());
+                }
+            });
+        }
+        return result;
+    }
+
+    private static List<String> expectedConstraints(ExtractedPath path) {
+        var result = new ArrayList<String>();
+        path.document().operations().forEach(operation -> {
+            if (operation instanceof PathOperation.Constraint constraint) {
+                result.add(normalize(constraint.expr()));
+            }
+        });
+        return result;
+    }
+
+    private static Set<String> fieldNames(List<FieldModel> fields) {
+        var result = new LinkedHashSet<String>();
+        fields.forEach(field -> result.add(field.name()));
+        return result;
+    }
+
+    private static boolean samePointer(
+            GeneratedTestData.PointerValue first,
+            GeneratedTestData.PointerValue second) {
+        if (first instanceof GeneratedTestData.NullPointer) {
+            return second instanceof GeneratedTestData.NullPointer;
+        }
+        return second instanceof GeneratedTestData.ObjectReference other
+                && ((GeneratedTestData.ObjectReference) first).objectId()
+                        .equals(other.objectId());
+    }
+
+    private static Term parseTerm(String expression) {
+        String normalized = normalize(expression);
+        if ("NULL".equals(normalized)) return new NullTerm();
+        if (INTEGER.matcher(normalized).matches()) {
+            try {
+                return new IntTerm(Integer.parseInt(normalized));
+            } catch (NumberFormatException error) {
+                throw new GeneratedTestDataException(
+                        Reason.UNSUPPORTED_CONSTRAINT,
+                        "integer literal is outside backend range: " + normalized);
+            }
+        }
+        var field = FIELD.matcher(normalized);
+        if (field.matches()) return new FieldTerm(field.group("base"), field.group("field"));
+        if (NAME.matcher(normalized).matches()) return new VarTerm(normalized);
+        throw new GeneratedTestDataException(
+                Reason.UNSUPPORTED_CONSTRAINT,
+                "unsupported concrete expression term: " + expression);
+    }
+
+    private static String normalize(String expression) {
+        return expression.replace("->", ".").strip().replaceAll("\\s+", " ");
+    }
+
+    private static GeneratedTestDataException invalid(
+            Reason reason,
+            String message,
+            ExtractedPath path,
+            Integer index) {
+        return exception(reason, message, path, index);
+    }
+
+    private static GeneratedTestDataException unsupported(
+            Reason reason,
+            String message,
+            ExtractedPath path,
+            Integer index) {
+        return exception(reason, message, path, index);
+    }
+
+    private static GeneratedTestDataException exception(
+            Reason reason,
+            String message,
+            ExtractedPath path,
+            Integer index) {
+        return new GeneratedTestDataException(
+                reason,
+                message,
+                index,
+                path == null || index == null ? null : path.provenance().get(index));
+    }
+
+    private sealed interface Term permits NullTerm, IntTerm, VarTerm, FieldTerm {}
+
+    private record NullTerm() implements Term {}
+
+    private record IntTerm(int value) implements Term {}
+
+    private record VarTerm(String name) implements Term {}
+
+    private record FieldTerm(String base, String field) implements Term {}
+
+    private static final class ReplayViolation extends RuntimeException {
+        private final ViolationKind kind;
+        private final int operationIndex;
+
+        private ReplayViolation(ViolationKind kind, int operationIndex, String message) {
+            super(message);
+            this.kind = kind;
+            this.operationIndex = operationIndex;
+        }
+    }
+}
