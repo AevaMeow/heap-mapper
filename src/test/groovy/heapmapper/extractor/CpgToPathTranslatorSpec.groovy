@@ -1,0 +1,816 @@
+package heapmapper.extractor
+
+import heapmapper.cpg.CpgExpression
+import heapmapper.cpg.CpgNode
+import heapmapper.cpg.SourceLocation
+import heapmapper.cpg.TargetPoint
+import heapmapper.mapper.AddressMapper
+import heapmapper.model.FieldModel
+import heapmapper.model.PathOperation
+import heapmapper.model.ResultStatus
+import heapmapper.model.StructureModel
+import spock.lang.Specification
+import spock.lang.Unroll
+
+import static heapmapper.extractor.CpgPathElement.BranchPolarity.FALSE
+import static heapmapper.extractor.CpgPathElement.BranchPolarity.TRUE
+import static heapmapper.extractor.CpgPathElement.BranchPolarity.UNCONDITIONAL
+import static heapmapper.extractor.UnsupportedCpgTranslationException.Reason
+
+class CpgToPathTranslatorSpec extends Specification {
+
+    private static final String FILE = "fixture.c"
+    private static final String TYPE = "type:Cell"
+    private static final CpgNode.Symbol HEAD = symbol("head", "parameter:head", 1)
+    private static final CpgNode.Symbol SECOND = symbol("second", "node:second", 1)
+    private static final CpgNode.Symbol THIRD = symbol("third", "node:third", 1)
+
+    @Unroll
+    def "normalizes pointer predicate #operator with #polarity branch to #expected"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(operator, ref(HEAD), new CpgExpression.NullLiteral()), polarity, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, target])
+
+        then:
+        translated.document().operations()[0] == new PathOperation.Constraint(expected)
+        translated.provenance()[0].phase() == OperationPhase.INITIAL_STATE_CONSTRAINT
+
+        where:
+        operator                                | polarity | expected
+        CpgExpression.BinaryOperator.EQUALS     | TRUE     | "head == NULL"
+        CpgExpression.BinaryOperator.EQUALS     | FALSE    | "head != NULL"
+        CpgExpression.BinaryOperator.NOT_EQUALS | TRUE     | "head != NULL"
+        CpgExpression.BinaryOperator.NOT_EQUALS | FALSE    | "head == NULL"
+    }
+
+    def "translates integer field equality"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(HEAD, "value"), new CpgExpression.IntegerLiteral(42)), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        expect:
+        translate([guard, target]).document().operations()[0] ==
+            new PathOperation.Constraint("head.value == 42")
+    }
+
+    def "inverts integer field disequality on a false branch"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                field(HEAD, "value"), new CpgExpression.IntegerLiteral(42)), FALSE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        expect:
+        translate([guard, target]).document().operations()[0] ==
+            new PathOperation.Constraint("head.value == 42")
+    }
+
+    def "rejects integer disequality that AddressMapper cannot represent"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                field(HEAD, "value"), new CpgExpression.IntegerLiteral(42)), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        translate([guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNREPRESENTABLE_PATH_CONSTRAINT
+        error.nodeId() == guard.nodeId()
+        error.location() == guard.provenance().location()
+        error.sourceConstruct() == guard.provenance().diagnosticCode()
+    }
+
+    def "rejects pointer field disequality through a guaranteed base alias"() {
+        given:
+        def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
+        def guard = predicate("guard", 11,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(HEAD, "next"), field(SECOND, "next")), FALSE, [HEAD, SECOND])
+        guard = new CpgPathElement(
+            guard.nodeId(), guard.kind(), guard.category(), guard.expression(), guard.call(),
+            guard.definitions(), guard.uses(), guard.fieldAccesses(), guard.branchPolarity(),
+            [alias.nodeId()], guard.controllingPredicateIds(), guard.provenance())
+        def target = target("target", 12, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        translate([alias, guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNREPRESENTABLE_PATH_CONSTRAINT
+    }
+
+    def "rejects pointer field disequality through identical field-load origins"() {
+        given:
+        def firstLoad = pointerAssignment(
+            "firstLoad", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def secondLoad = pointerAssignment(
+            "secondLoad", 11, THIRD, field(HEAD, "next"), [HEAD], [])
+        def guard = predicate("guard", 12,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(SECOND, "next"), field(THIRD, "next")), FALSE, [SECOND, THIRD])
+        guard = new CpgPathElement(
+            guard.nodeId(), guard.kind(), guard.category(), guard.expression(), guard.call(),
+            guard.definitions(), guard.uses(), guard.fieldAccesses(), guard.branchPolarity(),
+            [firstLoad.nodeId(), secondLoad.nodeId()], guard.controllingPredicateIds(),
+            guard.provenance())
+        def target = target("target", 13, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        translate([firstLoad, secondLoad, guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNREPRESENTABLE_PATH_CONSTRAINT
+    }
+
+    def "rejects an operator outside equality and disequality"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(HEAD), ref(HEAD)), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        translate([guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_OPERATOR
+    }
+
+    def "translates pointer field load and preserves alias dependency"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [])
+
+        when:
+        def translated = translate([assignment, target])
+
+        then:
+        translated.document().entryPointer() == "head"
+        translated.document().operations() == [
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+    }
+
+    def "marks a predicate on a target-local alias as runtime"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def guard = predicate("guard", 11,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        guard = new CpgPathElement(
+            guard.nodeId(), guard.kind(), guard.category(), guard.expression(), guard.call(),
+            guard.definitions(), guard.uses(), guard.fieldAccesses(), guard.branchPolarity(),
+            [assignment.nodeId()], guard.controllingPredicateIds(), guard.provenance())
+        def target = target("target", 12, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([assignment, guard, target])
+
+        then:
+        translated.document().operations()[1] == new PathOperation.Constraint("second != NULL")
+        translated.provenance()[1].phase() == OperationPhase.RUNTIME_PATH_OPERATION
+    }
+
+    def "translates a standalone one-level field read as dereference"() {
+        given:
+        def read = fieldRead("read", 10, field(HEAD, "next"), [HEAD], [])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        expect:
+        translate([read, target]).document().operations() == [
+            new PathOperation.Deref("head.next"),
+            new PathOperation.Deref("head.value")
+        ]
+    }
+
+    def "rejects pointer field store until runtime heap mutations are phase-aware"() {
+        given:
+        def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
+        def store = fieldWrite("store", 11, field(HEAD, "next"), ref(SECOND),
+            [HEAD, SECOND], [alias.nodeId()])
+        def target = target("target", 12, field(HEAD, "next"), [HEAD], [store.nodeId()], [])
+
+        when:
+        translate([alias, store, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+    }
+
+    def "rejects scalar field store instead of weakening it to a constraint"() {
+        given:
+        def store = fieldWrite("store", 10, field(HEAD, "value"),
+            new CpgExpression.IntegerLiteral(7), [HEAD], [])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [store.nodeId()], [])
+
+        when:
+        translate([store, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+    }
+
+    def "rejects scalar assignment"() {
+        given:
+        def scalar = new CpgNode.Symbol("symbol:n", "node:n", "n", "builtin:int", 0)
+        def assignment = element("scalar", CpgPathElement.Kind.SCALAR_ASSIGNMENT,
+            CpgPathElement.Category.RUNTIME_EVENT, 10,
+            binary(CpgExpression.BinaryOperator.ASSIGN,
+                ref(scalar), new CpgExpression.IntegerLiteral(7)), null,
+            [scalar], [], [], UNCONDITIONAL, [], [])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+    }
+
+    def "rejects repeated pointer definition"() {
+        given:
+        def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])
+        def second = pointerAssignment("second", 11, SECOND, field(HEAD, "next"),
+            [HEAD], [])
+        def target = target("target", 12, field(SECOND, "value"), [SECOND],
+            [second.nodeId()], [])
+
+        when:
+        translate([first, second, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.AMBIGUOUS_SYMBOL_DEFINITION
+    }
+
+    def "rejects missing reaching definition dependency"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND], [], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects shadowed symbols that collapse to one backend name"() {
+        given:
+        def shadow = new CpgNode.Symbol("symbol:shadow", "node:shadow", "head", TYPE, 1)
+        def assignment = pointerAssignment("assign", 10, shadow, ref(HEAD), [HEAD], [])
+        def target = target("target", 11, field(shadow, "value"), [shadow],
+            [assignment.nodeId()], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNRESOLVED_ALIAS
+    }
+
+    def "rejects multiple symbol identities for one declaration"() {
+        given:
+        def duplicate = new CpgNode.Symbol(
+            "symbol:duplicate", HEAD.declarationId(), "duplicate", TYPE, 1)
+        def assignment = pointerAssignment("assign", 10, duplicate, ref(HEAD), [HEAD], [])
+        def target = target("target", 11, field(duplicate, "value"), [duplicate],
+            [assignment.nodeId()], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects backend reserved NULL as a symbol name"() {
+        given:
+        def reserved = new CpgNode.Symbol(
+            "symbol:reserved", "node:reserved", "NULL", TYPE, 1)
+        def assignment = pointerAssignment("assign", 10, reserved, ref(HEAD), [HEAD], [])
+        def target = target("target", 11, field(reserved, "value"), [reserved],
+            [assignment.nodeId()], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNRESOLVED_SYMBOL
+    }
+
+    def "rejects a path that does not reference the declared entry pointer"() {
+        given:
+        def target = target("target", 10, field(SECOND, "value"), [SECOND], [], [])
+
+        when:
+        translate([target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNRESOLVED_SYMBOL
+    }
+
+    def "rejects a pointer whose semantic type differs from the entry pointer"() {
+        given:
+        def other = new CpgNode.Symbol(
+            "symbol:other", "node:other", "other", "type:Other", 1)
+        def assignment = pointerAssignment("assign", 10, other, ref(HEAD), [HEAD], [])
+        def target = target("target", 11,
+            new CpgExpression.FieldRef(other.id(), "value", "type:Other", "builtin:int"),
+            [other], [assignment.nodeId()], [])
+
+        when:
+        translate([assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_POINTER_OPERATION
+    }
+
+    def "rejects an authoritative dependency with the wrong symbol identity"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, ref(HEAD), [HEAD], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [])
+        def source = path([assignment, target])
+        source = new ExtractedCpgPath(
+            source.target(), source.targetNode(), source.elements(),
+            [new ExtractedCpgPath.DataDependency(
+                assignment.nodeId(), target.nodeId(), HEAD.id())],
+            source.controlDependencies())
+
+        when:
+        new CpgToPathTranslator().translate(source, structure(), HEAD.id())
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects expression symbols omitted from element uses"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, ref(HEAD), [HEAD], [])
+        def validGuard = predicate("guard", 11,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(SECOND, "value"), new CpgExpression.IntegerLiteral(7)), TRUE, [SECOND])
+        def guard = new CpgPathElement(
+            validGuard.nodeId(), validGuard.kind(), validGuard.category(),
+            validGuard.expression(), validGuard.call(), validGuard.definitions(), [HEAD],
+            validGuard.fieldAccesses(), validGuard.branchPolarity(), [],
+            validGuard.controllingPredicateIds(), validGuard.provenance())
+        def target = target("target", 12, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+        def source = new ExtractedCpgPath(
+            new TargetPoint("inspect", target.provenance().location()), target,
+            [assignment, guard, target],
+            [new ExtractedCpgPath.DataDependency(
+                assignment.nodeId(), target.nodeId(), SECOND.id())],
+            [new ExtractedCpgPath.ControlDependency(
+                guard.nodeId(), target.nodeId(), guard.branchPolarity())])
+
+        when:
+        new CpgToPathTranslator().translate(source, structure(), HEAD.id())
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects invented controllers absent from authoritative control edges"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+        def source = new ExtractedCpgPath(
+            new TargetPoint("inspect", target.provenance().location()), target,
+            [guard, target], [], [])
+
+        when:
+        new CpgToPathTranslator().translate(source, structure(), HEAD.id())
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects unsupported field identity"() {
+        given:
+        def target = target("target", 10, field(HEAD, "missing"), [HEAD], [], [])
+
+        when:
+        translate([target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_FIELD_ACCESS
+    }
+
+    def "rejects malloc without structured allocation size semantics"() {
+        given:
+        def allocation = allocation("alloc", 10, "malloc", SECOND)
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([allocation, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_MEMORY_OPERATION
+    }
+
+    def "rejects calloc because zero initialization would be lost"() {
+        given:
+        def allocation = allocation("alloc", 10, "calloc", SECOND)
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([allocation, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_MEMORY_OPERATION
+    }
+
+    def "keeps free as runtime and target dereference as target operation"() {
+        given:
+        def free = deallocation("free", 10, HEAD)
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        def translated = translate([free, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Free("head"),
+            new PathOperation.Deref("head.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.document().operations().findAll { operation ->
+            operation instanceof PathOperation.Constraint
+        }.isEmpty()
+    }
+
+    def "marks a predicate after free as runtime even for the entry pointer"() {
+        given:
+        def free = deallocation("free", 10, HEAD)
+        def guard = predicate("guard", 11,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(HEAD, "value"), new CpgExpression.IntegerLiteral(7)), TRUE, [HEAD])
+        def target = target("target", 12, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        def translated = translate([free, guard, target])
+
+        then:
+        translated.provenance()[1].phase() == OperationPhase.RUNTIME_PATH_OPERATION
+    }
+
+    def "rejects deallocation with an additional hidden expression"() {
+        given:
+        def validFree = deallocation("free", 10, HEAD)
+        def expression = field(HEAD, "value")
+        def malformedFree = new CpgPathElement(
+            validFree.nodeId(), validFree.kind(), validFree.category(), expression,
+            validFree.call(), validFree.definitions(), validFree.uses(),
+            fieldAccesses(expression, CpgNode.AccessKind.READ), validFree.branchPolarity(),
+            validFree.dataDependencyIds(), validFree.controllingPredicateIds(),
+            validFree.provenance())
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([malformedFree, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "rejects unknown memory call semantics"() {
+        given:
+        def badCall = new CpgNode.Call("arena_alloc", "arena_alloc",
+            CpgNode.CallKind.OTHER, [])
+        def allocation = element("alloc", CpgPathElement.Kind.ALLOCATION,
+            CpgPathElement.Category.RUNTIME_EVENT, 10, null, badCall,
+            [SECOND], [], [], UNCONDITIONAL, [], [])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([allocation, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_MEMORY_OPERATION
+    }
+
+    def "rejects ordinary call without dropping it"() {
+        given:
+        def call = element("call", CpgPathElement.Kind.CALL,
+            CpgPathElement.Category.RUNTIME_EVENT, 10, null,
+            new CpgNode.Call("observe", "observe", CpgNode.CallKind.NORMAL, []),
+            [], [], [], UNCONDITIONAL, [], [])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([call, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_EXPRESSION
+    }
+
+    def "rejects predicate that does not control target"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), FALSE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
+
+        when:
+        translate([guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+    }
+
+    def "translation is deterministic and preserves operation provenance order"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), FALSE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+        def source = path([guard, target])
+        def translator = new CpgToPathTranslator()
+
+        when:
+        def first = translator.translate(source, structure(), HEAD.id())
+        def second = translator.translate(source, structure(), HEAD.id())
+
+        then:
+        first == second
+        first.provenance()*.operationIndex() == [0, 1]
+        first.provenance()*.location()*.line() == [10, 11]
+        first.provenance()*.cpgNodeIds() == [[guard.nodeId()], [target.nodeId()]]
+    }
+
+    def "translated supported path is semantically accepted by AddressMapper"() {
+        given:
+        def first = predicate("headGuard", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), FALSE, [HEAD])
+        def second = predicate("nextGuard", 11,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                field(HEAD, "next"), new CpgExpression.NullLiteral()), FALSE, [HEAD])
+        def value = predicate("valueGuard", 12,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                field(HEAD, "value"), new CpgExpression.IntegerLiteral(7)), FALSE, [HEAD])
+        def controllers = [first.nodeId(), second.nodeId(), value.nodeId()]
+        def target = target("target", 13, field(HEAD, "value"), [HEAD], [], controllers)
+
+        when:
+        def translated = translate([first, second, value, target])
+        def mapping = new AddressMapper("head", "inspect_guarded", structure())
+            .processPath(translated.document().operations())
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Constraint("head.next != NULL"),
+            new PathOperation.Constraint("head.value == 7"),
+            new PathOperation.Deref("head.value")
+        ]
+        mapping.status() == ResultStatus.SAFE
+        mapping.env()["head"] != null
+        mapping.numericValues().values()*.values().flatten() == [7]
+    }
+
+    private static ExtractedPath translate(List<CpgPathElement> elements) {
+        new CpgToPathTranslator().translate(path(elements), structure(), HEAD.id())
+    }
+
+    private static ExtractedCpgPath path(List<CpgPathElement> elements) {
+        def target = elements.last()
+        def point = new TargetPoint("inspect", target.provenance().location())
+        def byId = elements.collectEntries { [(it.nodeId()): it] }
+        def data = elements.collectMany { consumer ->
+            consumer.dataDependencyIds().collect { producerId ->
+                def producer = byId[producerId] as CpgPathElement
+                def symbolIds = producer.definitions()*.id().intersect(consumer.uses()*.id())
+                if (symbolIds.isEmpty()) {
+                    def writtenBases = producer.fieldAccesses().findAll {
+                        it.access() == CpgNode.AccessKind.WRITE
+                    }*.baseSymbolId()
+                    def consumedBases = consumer.fieldAccesses()*.baseSymbolId()
+                    symbolIds = writtenBases.intersect(consumedBases)
+                }
+                assert symbolIds.size() == 1
+                new ExtractedCpgPath.DataDependency(
+                    producerId, consumer.nodeId(), symbolIds.first())
+            }
+        }
+        def control = elements.collectMany { controlled ->
+            controlled.controllingPredicateIds().collect { predicateId ->
+                def predicate = byId[predicateId] as CpgPathElement
+                new ExtractedCpgPath.ControlDependency(
+                    predicateId, controlled.nodeId(), predicate.branchPolarity())
+            }
+        }
+        new ExtractedCpgPath(point, target, elements, data, control)
+    }
+
+    private static StructureModel structure() {
+        new StructureModel("Cell", [
+            FieldModel.intField("value"),
+            FieldModel.pointerField("next", "Cell")
+        ])
+    }
+
+    private static CpgPathElement predicate(
+        String id,
+        int line,
+        CpgExpression expression,
+        CpgPathElement.BranchPolarity polarity,
+        List<CpgNode.Symbol> uses
+    ) {
+        element(id, CpgPathElement.Kind.CONTROL_PREDICATE,
+            CpgPathElement.Category.PATH_CONDITION, line, expression, null,
+            [], uses, fieldAccesses(expression, CpgNode.AccessKind.READ),
+            polarity, [], [])
+    }
+
+    private static CpgPathElement pointerAssignment(
+        String id,
+        int line,
+        CpgNode.Symbol destination,
+        CpgExpression source,
+        List<CpgNode.Symbol> uses,
+        List<String> dependencies
+    ) {
+        element(id, CpgPathElement.Kind.POINTER_ASSIGNMENT,
+            CpgPathElement.Category.RUNTIME_EVENT, line,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(destination), source), null,
+            [destination], uses, fieldAccesses(source, CpgNode.AccessKind.READ),
+            UNCONDITIONAL, dependencies, [])
+    }
+
+    private static CpgPathElement fieldRead(
+        String id,
+        int line,
+        CpgExpression.FieldRef field,
+        List<CpgNode.Symbol> uses,
+        List<String> dependencies
+    ) {
+        element(id, CpgPathElement.Kind.FIELD_READ,
+            CpgPathElement.Category.RUNTIME_EVENT, line, field, null,
+            [], uses, fieldAccesses(field, CpgNode.AccessKind.READ),
+            UNCONDITIONAL, dependencies, [])
+    }
+
+    private static CpgPathElement fieldWrite(
+        String id,
+        int line,
+        CpgExpression.FieldRef field,
+        CpgExpression source,
+        List<CpgNode.Symbol> uses,
+        List<String> dependencies
+    ) {
+        element(id, CpgPathElement.Kind.FIELD_WRITE,
+            CpgPathElement.Category.RUNTIME_EVENT, line,
+            binary(CpgExpression.BinaryOperator.ASSIGN, field, source), null,
+            [], uses, [fieldAccess(field, CpgNode.AccessKind.WRITE)],
+            UNCONDITIONAL, dependencies, [])
+    }
+
+    private static CpgPathElement allocation(
+        String id,
+        int line,
+        String name,
+        CpgNode.Symbol destination
+    ) {
+        element(id, CpgPathElement.Kind.ALLOCATION,
+            CpgPathElement.Category.RUNTIME_EVENT, line, null,
+            new CpgNode.Call(name, name, CpgNode.CallKind.MALLOC, []),
+            [destination], [], [], UNCONDITIONAL, [], [])
+    }
+
+    private static CpgPathElement deallocation(
+        String id,
+        int line,
+        CpgNode.Symbol argument
+    ) {
+        element(id, CpgPathElement.Kind.DEALLOCATION,
+            CpgPathElement.Category.RUNTIME_EVENT, line, null,
+            new CpgNode.Call("free", "free", CpgNode.CallKind.FREE, [argument.id()]),
+            [], [argument], [], UNCONDITIONAL, [], [])
+    }
+
+    private static CpgPathElement target(
+        String id,
+        int line,
+        CpgExpression.FieldRef expression,
+        List<CpgNode.Symbol> uses,
+        List<String> dependencies,
+        List<String> controllers
+    ) {
+        element(id, CpgPathElement.Kind.TARGET,
+            CpgPathElement.Category.TARGET_OPERATION, line, expression, null,
+            [], uses, fieldAccesses(expression, CpgNode.AccessKind.READ),
+            UNCONDITIONAL, dependencies, controllers)
+    }
+
+    private static CpgPathElement element(
+        String id,
+        CpgPathElement.Kind kind,
+        CpgPathElement.Category category,
+        int line,
+        CpgExpression expression,
+        CpgNode.Call call,
+        List<CpgNode.Symbol> definitions,
+        List<CpgNode.Symbol> uses,
+        List<CpgNode.FieldAccess> accesses,
+        CpgPathElement.BranchPolarity polarity,
+        List<String> dependencies,
+        List<String> controllers
+    ) {
+        String nodeId = "node:${id}".toString()
+        new CpgPathElement(
+            nodeId, kind, category, expression, call, definitions, uses, accesses,
+            polarity, dependencies, controllers,
+            new CpgPathProvenance("inspect", new SourceLocation(FILE, line, 1),
+                [nodeId], id)
+        )
+    }
+
+    private static CpgNode.Symbol symbol(String name, String declaration, int pointerDepth) {
+        new CpgNode.Symbol("symbol:${name}".toString(), declaration, name, TYPE, pointerDepth)
+    }
+
+    private static CpgExpression.SymbolRef ref(CpgNode.Symbol symbol) {
+        new CpgExpression.SymbolRef(symbol.id())
+    }
+
+    private static CpgExpression.FieldRef field(CpgNode.Symbol base, String name) {
+        new CpgExpression.FieldRef(base.id(), name, TYPE,
+            name == "next" ? "${TYPE}:pointer:1" : "builtin:int")
+    }
+
+    private static CpgExpression.Binary binary(
+        CpgExpression.BinaryOperator operator,
+        CpgExpression left,
+        CpgExpression right
+    ) {
+        new CpgExpression.Binary(operator, left, right)
+    }
+
+    private static List<CpgNode.FieldAccess> fieldAccesses(
+        CpgExpression expression,
+        CpgNode.AccessKind kind
+    ) {
+        if (expression instanceof CpgExpression.FieldRef) {
+            return [fieldAccess(expression as CpgExpression.FieldRef, kind)]
+        }
+        if (expression instanceof CpgExpression.Binary) {
+            def binary = expression as CpgExpression.Binary
+            return fieldAccesses(binary.left(), kind) + fieldAccesses(binary.right(), kind)
+        }
+        []
+    }
+
+    private static CpgNode.FieldAccess fieldAccess(
+        CpgExpression.FieldRef field,
+        CpgNode.AccessKind kind
+    ) {
+        new CpgNode.FieldAccess(field.baseSymbolId(), field.fieldName(),
+            field.ownerTypeId(), field.resultTypeId(), kind)
+    }
+}

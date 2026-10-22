@@ -8,7 +8,13 @@ import heapmapper.cpg.TargetPoint
 import heapmapper.extractor.CpgPathElement
 import heapmapper.extractor.CpgPathExtractor
 import heapmapper.extractor.CpgStructureExtractor
+import heapmapper.extractor.CpgToPathTranslator
+import heapmapper.extractor.OperationPhase
+import heapmapper.mapper.AddressMapper
 import heapmapper.model.FieldModel
+import heapmapper.model.PathOperation
+import heapmapper.model.ResultStatus
+import heapmapper.model.ViolationKind
 import spock.lang.Requires
 import spock.lang.Specification
 
@@ -57,7 +63,7 @@ class JoernIntegrationSpec extends Specification {
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
-    def "extracts an ordered UAF path from a real Joern slice"() {
+    def "extracts and translates an ordered UAF path from a real Joern slice"() {
         given:
         def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
         def target = new TargetPoint(
@@ -73,6 +79,8 @@ class JoernIntegrationSpec extends Specification {
         def slice = ((SourceAnalysisResult.Success) result).slice()
         def structure = new CpgStructureExtractor().extract(slice)
         def path = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            path, structure, entryPointerSymbolId(slice, path))
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -114,5 +122,92 @@ class JoernIntegrationSpec extends Specification {
         ]
         path.targetNode().dataDependencyIds() == [path.elements()[1].nodeId()]
         path.targetNode().provenance().location() == target.location()
+
+        and:
+        translated.document().entryPointer() == "head"
+        translated.document().targetFunction() == "inspect"
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Constraint("second != NULL"),
+            new PathOperation.Constraint("second.value == 42"),
+            new PathOperation.Free("second"),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance()[4].location().line() == 22
+        translated.provenance().findAll {
+            it.phase() == OperationPhase.INITIAL_STATE_CONSTRAINT
+        }*.operationIndex() == [0]
+
+        and: "backend analysis observes runtime free before the target, not an initial free"
+        def mapping = new AddressMapper("head", "inspect", structure)
+            .processPath(translated.document().operations())
+        mapping.status() == ResultStatus.VIOLATION
+        mapping.violationKind() == ViolationKind.USE_AFTER_FREE
+        mapping.terminalOperationIndex() == 5
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "translates a fully supported guarded source path for AddressMapper"() {
+        given:
+        def source = Path.of("examples/source/guarded_cell.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_guarded",
+            new SourceLocation(source.toString(), 19, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            extracted, structure, entryPointerSymbolId(slice, extracted))
+        def mapping = new AddressMapper("head", "inspect_guarded", structure)
+            .processPath(translated.document().operations())
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        extracted.elements()*.provenance()*.location()*.line() == [10, 13, 16, 19]
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Constraint("head.next != NULL"),
+            new PathOperation.Constraint("head.value == 7"),
+            new PathOperation.Deref("head.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance()*.location()*.line() == [10, 13, 16, 19]
+
+        and:
+        mapping.status() == ResultStatus.SAFE
+        mapping.env()["head"] != null
+        mapping.pointerLinks()[mapping.env()["head"]]["next"] != null
+        mapping.numericValues()[mapping.env()["head"]]["value"] == 7
+    }
+
+    private static String entryPointerSymbolId(def slice, def path) {
+        def parameter = slice.method().parameters().find { it.pointerDepth() == 1 }
+        assert parameter != null
+        def symbols = path.elements().collectMany { it.definitions() + it.uses() }
+            .findAll { it.declarationId() == parameter.id() }
+            .unique { it.id() }
+        assert symbols.size() == 1
+        symbols.first().id()
     }
 }
