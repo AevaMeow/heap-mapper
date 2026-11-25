@@ -146,6 +146,47 @@ java -jar target/heap-mapper-1.0.0-all.jar \
 mvn clean test
 ```
 
+Опциональные интеграционные тесты исходного frontend требуют внешнюю установку
+Joern `v4.0.662`. Воспроизводимая установка, команды проверки и исследование
+автоматического выбора операций описаны в
+[`docs/joern-operation-discovery.md`](docs/joern-operation-discovery.md).
+Source API умеет получать versioned каталог уже поддержанных direct field-read
+и direct standard-`free` целей. `JoernSourceSession` строит один временный CPG,
+после чего независимо экспортирует каталог, method-wide operation flow и один
+schema-v1 `CpgSlice` на каждую цель:
+
+```java
+try (var session = frontend.openSession(List.of(sourceA, sourceB))) {
+    var catalog = session.discover();
+    var targets = catalog.candidates().stream().map(candidate -> candidate.target()).toList();
+    var slices = session.analyzeAll(targets);
+    var generated = new SourceTargetBatchOrchestrator().process(slices);
+}
+```
+
+`SourceTargetBatchOrchestrator` независимо проводит каждый успешно
+экспортированный slice через извлечение структуры и пути, структурное разрешение
+входного указателя, трансляцию и `GeneratedTestDataGenerator`. Результат каждой
+цели имеет статус `GENERATED`, `UNSAT`, `UNSUPPORTED` или
+`TECHNICAL_FAILURE`, последнюю успешную стадию, частичные артефакты, длительность
+downstream-обработки и размер построенной кучи. Время Joern export остаётся в
+`JoernSessionMetrics`. Ошибка одной цели не останавливает остальные.
+Входной указатель связывается с parameter declaration через
+`CpgNode.Symbol.declarationId`; порядок параметров и совпадение имён не
+используются как эвристика. Несколько pointer parameters допустимы, когда они
+имеют общий root type и выбранный path структурно зависит ровно от одного из них.
+
+Пакетный orchestrator пока заканчивается на `GeneratedTestData` и намеренно не
+запускает `ExecutableStage`. Автоматический выбор целей также остаётся задачей
+отдельного слоя.
+
+Старые `SourceAnalysisRequest`, `OperationCatalogRequest` и
+`OperationFlowRequest` сохранены; каждый такой запрос открывает короткоживущую
+single-source session. Session переиспользует файл CPG, но каждый export всё ещё
+запускает отдельный процесс Joern и заново загружает граф. Multi-file input
+ограничен файлами с уникальными basenames; используемые локальные headers нужно
+явно включать в source set.
+
 ## Экспериментальная оценка работы прототипа
 
 Тестовые наборы расположены в каталоге `benchmarks`. Запуск полной выборки:

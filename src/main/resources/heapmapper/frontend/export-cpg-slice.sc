@@ -23,6 +23,9 @@ def isBuiltin(typeName: String): Boolean = Set(
 def isFunctionPointer(typeName: String): Boolean =
   typeName.contains("(*)") || typeName.matches(".*\\(\\*[^)]*\\).*")
 
+def isNullIdentifier(identifier: Identifier): Boolean =
+  identifier.name == "NULL" && identifier.code == "<unknown> NULL"
+
 def declaredFunctionPointers(declaration: TypeDecl): List[Local] =
   declaration.ast.isLocal.l.filter { local =>
     local.astParent.isTypeDecl && local.astParent.id == declaration.id
@@ -147,7 +150,7 @@ def expression(
   locals: List[Local],
   declarations: List[TypeDecl]
 ): Value = value match {
-  case identifier: Identifier if identifier.code.contains("NULL") =>
+  case identifier: Identifier if isNullIdentifier(identifier) =>
     Obj("kind" -> Str("NULL"))
   case identifier: Identifier =>
     val declaration = declarationFor(identifier, parameters, locals)
@@ -204,7 +207,7 @@ def usedIdentifiers(value: Expression): List[Identifier] = {
     case _ => None
   }
   value.ast.isIdentifier.l
-    .filterNot(_.code.contains("NULL"))
+    .filterNot(isNullIdentifier)
     .filterNot(identifier => assignmentDestination.contains(identifier.id))
 }
 
@@ -272,7 +275,7 @@ def callJson(
 ): Obj = {
   val argumentSymbols = call.argument.l.flatMap { argument =>
     argument.ast.isIdentifier.l
-      .filterNot(_.code.contains("NULL"))
+      .filterNot(isNullIdentifier)
       .map(identifier => declarationFor(identifier, parameters, locals))
   }.distinctBy(_.id)
   Obj(
@@ -303,7 +306,7 @@ def supportedStructuredExpression(value: Expression): Boolean = value match {
 def hasDirectSymbolArgument(value: Call): Boolean = {
   val arguments = value.argument.l
   arguments.size == 1 && arguments.head.isInstanceOf[Identifier] &&
-    !arguments.head.code.contains("NULL")
+    !isNullIdentifier(arguments.head.asInstanceOf[Identifier])
 }
 
 def exportedKind(value: Call, targetId: Long): String = {
@@ -479,11 +482,23 @@ def fieldJson(
 @main def main(
   functionName: String,
   sourceFile: String,
+  cpgSourceFile: String,
+  cpgRoot: String,
   targetLine: Int,
   targetColumn: Int,
   outputFile: String
 ) = {
-  val methods = cpg.method.nameExact(functionName).internal.l
+  val requestedPath = Paths.get(cpgSourceFile).toAbsolutePath.normalize
+  val requestedRoot = Paths.get(cpgRoot).toAbsolutePath.normalize
+  val cpgRoots = cpg.metaData.root.l.map(root => Paths.get(root).toAbsolutePath.normalize)
+  if (cpgRoots != List(requestedRoot))
+    fail(s"CPG source root does not match requested root: ${cpgRoots.mkString(", ")}")
+  val sourceDirectory = if (Files.isDirectory(requestedRoot)) requestedRoot else requestedRoot.getParent
+  val methods = cpg.method.nameExact(functionName).internal.l.filter { method =>
+    val file = Paths.get(method.filename)
+    val resolved = if (file.isAbsolute) file.normalize else sourceDirectory.resolve(file).normalize
+    resolved == requestedPath
+  }
   if (methods.size != 1)
     fail(s"expected one internal method '$functionName', found ${methods.size}")
   val method = methods.head
@@ -550,7 +565,7 @@ def fieldJson(
 
   val relevantLocals = operations
     .flatMap(operation => operation.ast.isIdentifier.l)
-    .filterNot(_.code.contains("NULL"))
+    .filterNot(isNullIdentifier)
     .flatMap(_.refsTo.l.collect { case local: Local => local })
     .distinctBy(_.id)
   val sliceNodes = relevantLocals
@@ -585,7 +600,7 @@ def fieldJson(
         (operation.id, nextOperation, branch)
       }
     }
-  }.distinct
+  }.distinct.sortBy(edge => (edge._1, edge._2, edge._3))
 
   val conditionBranches = conditionsByControl.map { condition =>
     val targetSuccessors = cfgOutgoing.getOrElse(condition.id, List.empty)
@@ -603,7 +618,7 @@ def fieldJson(
       operations.filterNot(_.id == condition.id).filter { operation =>
         operation.ast.id.toSet.exists(controlledIds.contains)
       }.map(operation => (condition.id, operation.id, conditionBranches(condition.id)))
-  }.distinct
+  }.distinct.sortBy(edge => (edge._1, edge._2, edge._3))
 
   val operationUses = operations.map { operation =>
     operation.id -> usedIdentifiers(operation).map { identifier =>
@@ -625,7 +640,7 @@ def fieldJson(
         else None
       }
     }
-  }.distinct
+  }.distinct.sortBy(edge => (edge._1, edge._2, edge._3))
   val fieldDataEdges = operations.flatMap { producer =>
     writtenFields(producer).flatMap { definition =>
       val (base, fieldName, _, _) = directField(
@@ -663,7 +678,9 @@ def fieldJson(
         "branch" -> Str(branch)
       )
     } ++
-    (dataEdges ++ fieldDataEdges).distinct.map { case (source, destination, usedSymbol) =>
+    (dataEdges ++ fieldDataEdges).distinct
+      .sortBy(edge => (edge._1, edge._2, edge._3))
+      .map { case (source, destination, usedSymbol) =>
       Obj(
         "source_id" -> Str(s"node:$source"),
         "target_id" -> Str(s"node:$destination"),

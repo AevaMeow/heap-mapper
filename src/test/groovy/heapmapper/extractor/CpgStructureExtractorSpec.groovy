@@ -49,6 +49,18 @@ class CpgStructureExtractorSpec extends Specification {
             [FieldModel.intField("spectralIndex"), FieldModel.pointerField("wormholePort", "QuasarBucket"), FieldModel.pointerField("echoSpine", "QuasarBucket")]
     }
 
+    def "extracts one shared root type from multiple pointer parameters"() {
+        when:
+        def model = new CpgStructureExtractor().extract(multipleRootsSlice())
+
+        then:
+        model.name() == "Pair"
+        model.fields() == [
+            FieldModel.intField("value"),
+            FieldModel.pointerField("next", "Pair")
+        ]
+    }
+
     @Unroll
     def "reports #expectedReason for #label"() {
         when:
@@ -62,7 +74,7 @@ class CpgStructureExtractorSpec extends Specification {
         where:
         label                         | inputSlice                                      | expectedReason
         "no pointer parameter"        | noRootPointerSlice()                           | Reason.NO_ROOT_POINTER
-        "multiple root pointers"      | multipleRootsSlice()                           | Reason.MULTIPLE_ROOT_POINTERS
+        "multiple root types"         | differentRootsSlice()                         | Reason.MULTIPLE_ROOT_POINTERS
         "root pointer depth two"      | rootDepthTwoSlice()                            | Reason.POINTER_DEPTH_GT_ONE
         "field pointer depth two"     | fieldDepthTwoSlice()                           | Reason.POINTER_DEPTH_GT_ONE
         "unsupported scalar field"    | unsupportedFieldSlice()                        | Reason.UNSUPPORTED_FIELD_TYPE
@@ -88,6 +100,15 @@ class CpgStructureExtractorSpec extends Specification {
         slice([type], [
             parameter("first", type.id(), 1, 0),
             parameter("second", type.id(), 1, 1)
+        ])
+    }
+
+    private static CpgSlice differentRootsSlice() {
+        def first = recursive("type:First", "First")
+        def second = recursive("type:Second", "Second")
+        slice([first, second], [
+            parameter("first", first.id(), 1, 0),
+            parameter("second", second.id(), 1, 1)
         ])
     }
 

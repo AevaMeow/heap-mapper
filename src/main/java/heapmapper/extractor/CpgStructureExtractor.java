@@ -7,6 +7,7 @@ import heapmapper.model.FieldModel;
 import heapmapper.model.StructureModel;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -29,35 +30,45 @@ public final class CpgStructureExtractor {
         if (pointerParameters.isEmpty()) {
             throw unsupported(Reason.NO_ROOT_POINTER, "target method has no pointer parameter");
         }
-        if (pointerParameters.size() > 1) {
-            throw unsupported(
-                    Reason.MULTIPLE_ROOT_POINTERS,
-                    "target method has " + pointerParameters.size() + " pointer parameters");
-        }
-
-        CpgMethod.Parameter rootParameter = pointerParameters.getFirst();
-        if (rootParameter.pointerDepth() > 1) {
+        CpgMethod.Parameter unsupportedDepth = pointerParameters.stream()
+                .filter(parameter -> parameter.pointerDepth() != 1)
+                .min(Comparator.comparingInt(CpgMethod.Parameter::index))
+                .orElse(null);
+        if (unsupportedDepth != null) {
             throw unsupported(
                     Reason.POINTER_DEPTH_GT_ONE,
-                    "root parameter '" + rootParameter.name() + "' has pointer depth "
-                            + rootParameter.pointerDepth());
+                    "root parameter '" + unsupportedDepth.name() + "' has pointer depth "
+                            + unsupportedDepth.pointerDepth());
         }
+
+        List<String> rootTypeIds = pointerParameters.stream()
+                .map(CpgMethod.Parameter::typeId)
+                .distinct()
+                .sorted()
+                .toList();
+        if (rootTypeIds.size() > 1) {
+            throw unsupported(
+                    Reason.MULTIPLE_ROOT_POINTERS,
+                    "pointer parameters reference multiple root types: "
+                            + String.join(", ", rootTypeIds));
+        }
+        String rootTypeId = rootTypeIds.getFirst();
 
         Map<String, List<CpgTypeDecl>> typesById = slice.types().stream()
                 .collect(Collectors.groupingBy(CpgTypeDecl::id));
         List<CpgTypeDecl> rootMatches =
-                typesById.getOrDefault(rootParameter.typeId(), List.of());
+                typesById.getOrDefault(rootTypeId, List.of());
         if (rootMatches.isEmpty()) {
             throw unsupported(
                     Reason.UNRESOLVED_TYPE,
                     "root parameter type is not present in the CPG slice: "
-                            + rootParameter.typeId());
+                            + rootTypeId);
         }
         if (rootMatches.size() > 1) {
             throw unsupported(
                     Reason.AMBIGUOUS_TYPE_DECL,
                     "multiple type declarations match root parameter type: "
-                            + rootParameter.typeId());
+                            + rootTypeId);
         }
 
         CpgTypeDecl rootType = rootMatches.getFirst();

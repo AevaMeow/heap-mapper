@@ -480,6 +480,79 @@ class CpgToPathTranslatorSpec extends Specification {
         }.isEmpty()
     }
 
+    def "translates standard free as the target operation after one object use"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def read = fieldRead("read", 11, field(HEAD, "value"), [HEAD], [])
+        def target = targetFree("target", 12, HEAD, [], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, read, target])
+        def mapping = new AddressMapper("head", "inspect", structure())
+            .processPath(translated.document().operations())
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Deref("head.value"),
+            new PathOperation.Free("head")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance().last().explanation() == "selected CPG target node:target"
+        mapping.status() == ResultStatus.SAFE
+        mapping.nodeStates()[mapping.env()["head"]] == "freed"
+    }
+
+    def "translates one target free through a pointer alias"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def alias = pointerAssignment("alias", 11, SECOND, ref(HEAD), [HEAD], [])
+        def read = fieldRead("read", 12, field(SECOND, "value"), [SECOND], [alias.nodeId()])
+        def target = targetFree("target", 13, SECOND, [alias.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, alias, read, target])
+        def mapping = new AddressMapper("head", "inspect", structure())
+            .processPath(translated.document().operations())
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Deref("second.value"),
+            new PathOperation.Free("second")
+        ]
+        translated.provenance().count {
+            it.phase() == OperationPhase.TARGET_OPERATION
+        } == 1
+        mapping.status() == ResultStatus.SAFE
+        mapping.env()["head"] == mapping.env()["second"]
+        mapping.nodeStates()[mapping.env()["second"]] == "freed"
+    }
+
+    def "rejects an ordinary call used as a target"() {
+        given:
+        def target = element("target", CpgPathElement.Kind.TARGET,
+            CpgPathElement.Category.TARGET_OPERATION, 10, null,
+            new CpgNode.Call("observe", "observe", CpgNode.CallKind.NORMAL, [HEAD.id()]),
+            [], [HEAD], [], UNCONDITIONAL, [], [])
+
+        when:
+        translate([target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_EXPRESSION
+    }
+
     def "marks a predicate after free as runtime even for the entry pointer"() {
         given:
         def free = deallocation("free", 10, HEAD)
@@ -746,6 +819,19 @@ class CpgToPathTranslatorSpec extends Specification {
             CpgPathElement.Category.TARGET_OPERATION, line, expression, null,
             [], uses, fieldAccesses(expression, CpgNode.AccessKind.READ),
             UNCONDITIONAL, dependencies, controllers)
+    }
+
+    private static CpgPathElement targetFree(
+        String id,
+        int line,
+        CpgNode.Symbol argument,
+        List<String> dependencies,
+        List<String> controllers
+    ) {
+        element(id, CpgPathElement.Kind.TARGET,
+            CpgPathElement.Category.TARGET_OPERATION, line, null,
+            new CpgNode.Call("free", "free", CpgNode.CallKind.FREE, [argument.id()]),
+            [], [argument], [], UNCONDITIONAL, dependencies, controllers)
     }
 
     private static CpgPathElement element(

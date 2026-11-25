@@ -3,12 +3,17 @@ package heapmapper.frontend
 import heapmapper.cpg.CpgEdge
 import heapmapper.cpg.CpgExpression
 import heapmapper.cpg.CpgNode
+import heapmapper.cpg.OperationCandidate
+import heapmapper.cpg.OperationFlowGraph
 import heapmapper.cpg.SourceLocation
 import heapmapper.cpg.TargetPoint
 import heapmapper.extractor.CpgPathElement
 import heapmapper.extractor.CpgPathExtractor
 import heapmapper.extractor.CpgStructureExtractor
 import heapmapper.extractor.CpgToPathTranslator
+import heapmapper.extractor.DynamicObjectSequenceAnalyzer
+import heapmapper.extractor.DynamicObjectSequenceResult
+import heapmapper.extractor.EntryPointerSymbolResolver
 import heapmapper.extractor.OperationPhase
 import heapmapper.extractor.UnsupportedCpgTranslationException
 import heapmapper.generator.GeneratedTestData
@@ -18,12 +23,366 @@ import heapmapper.model.FieldModel
 import heapmapper.model.PathOperation
 import heapmapper.model.ResultStatus
 import heapmapper.model.ViolationKind
+import heapmapper.pipeline.SourceTargetBatchOrchestrator
+import heapmapper.pipeline.SourceTargetBatchResult
 import spock.lang.Requires
 import spock.lang.Specification
 
+import java.nio.file.Files
 import java.nio.file.Path
 
 class JoernIntegrationSpec extends Specification {
+
+    private static final EntryPointerSymbolResolver ENTRY_POINTERS =
+        new EntryPointerSymbolResolver()
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "reuses one real CPG for discovery flow and multiple target slices"() {
+        given:
+        def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+        def workspace
+
+        when:
+        def catalog
+        def graph
+        def firstSlice
+        def secondSlice
+        def repeatedSlice
+        def metrics
+        try (def session = frontend.openSession(source)) {
+            workspace = session.workspace()
+            catalog = session.discover()
+            graph = session.inspect("inspect")
+            def targets = catalog.candidates()*.target()
+            firstSlice = session.analyze(targets.find { it.location().line() == 22 })
+            secondSlice = session.analyze(targets.find { it.location().line() == 24 })
+            repeatedSlice = session.analyze(targets.find { it.location().line() == 24 })
+            metrics = session.metrics()
+        }
+
+        then:
+        catalog.candidates()*.target()*.location()*.line() == [14, 19, 22, 24]
+        graph.method().name() == "inspect"
+        ((SourceAnalysisResult.Success) firstSlice).slice().target().point().location().line() == 22
+        ((SourceAnalysisResult.Success) secondSlice).slice().target().point().location().line() == 24
+        repeatedSlice == secondSlice
+        metrics.exports()*.kind() == [
+            JoernSessionMetrics.ExportKind.DISCOVERY,
+            JoernSessionMetrics.ExportKind.OPERATION_FLOW,
+            JoernSessionMetrics.ExportKind.TARGET_SLICE,
+            JoernSessionMetrics.ExportKind.TARGET_SLICE,
+            JoernSessionMetrics.ExportKind.TARGET_SLICE
+        ]
+        metrics.exports()*.outcome().unique() == [JoernSessionMetrics.Outcome.SUCCESS]
+        !Files.exists(workspace)
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "generates independent test data for multiple targets from one real CPG"() {
+        given:
+        def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def generated
+        try (def session = frontend.openSession(source)) {
+            def targets = session.discover().candidates()
+                .findAll { it.target().location().line() in [22, 24] }
+                *.target()
+            generated = new SourceTargetBatchOrchestrator().process(
+                session.analyzeAll(targets))
+        }
+
+        then:
+        generated.entries()*.target()*.location()*.line() == [22, 24]
+        generated.entries()*.status() == [
+            SourceTargetBatchResult.Status.GENERATED,
+            SourceTargetBatchResult.Status.GENERATED
+        ]
+        generated.entries()*.artifacts()*.mappingResult()*.status() == [
+            ResultStatus.SAFE,
+            ResultStatus.VIOLATION
+        ]
+        generated.entries()[1].artifacts().mappingResult().violationKind() ==
+            ViolationKind.USE_AFTER_FREE
+        generated.entries()*.generatedStructureSize()*.objectCount() == [2, 2]
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "builds one real CPG for an explicit source set and maps slices to original files"() {
+        given:
+        def artifact = Path.of("examples/source/artifact.c").toAbsolutePath()
+        def packet = Path.of(
+            "src/test/resources/frontend/session_packet.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def catalog
+        def artifactSlice
+        def packetSlice
+        def packetFlow
+        def metrics
+        try (def session = frontend.openSession([packet, artifact])) {
+            packetFlow = session.inspect(packet, "inspect_packet")
+            catalog = session.discover()
+            def artifactTarget = catalog.candidates().find {
+                it.target().function() == "inspect_artifact"
+            }.target()
+            def packetTarget = catalog.candidates().find {
+                it.target().function() == "inspect_packet"
+            }.target()
+            artifactSlice = session.analyze(artifact, artifactTarget)
+            packetSlice = session.analyze(packet, packetTarget)
+            metrics = session.metrics()
+        }
+
+        then:
+        packetFlow.method().name() == "inspect_packet"
+        catalog.candidates()*.target()*.function().toSet() ==
+            ["inspect_artifact", "inspect_packet"] as Set
+        ((SourceAnalysisResult.Success) artifactSlice).slice().target().point().location().file() ==
+            artifact.toString()
+        ((SourceAnalysisResult.Success) packetSlice).slice().target().point().location().file() ==
+            packet.toString()
+        metrics.exports()*.kind().count(JoernSessionMetrics.ExportKind.DISCOVERY) == 2
+        metrics.exports()*.kind().count(JoernSessionMetrics.ExportKind.TARGET_SLICE) == 2
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "exports method-wide operation flow and confirms a UAF sequence"() {
+        given:
+        def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def graph = frontend.inspect(new OperationFlowRequest(source, "inspect"))
+        def results = new DynamicObjectSequenceAnalyzer().analyze(graph)
+
+        then:
+        graph.method().name() == "inspect"
+        graph.operations()*.location()*.line().containsAll([14, 19, 22, 24])
+        graph.operations().find { it.location().line() == 22 }.reachingDefinitionIds().size() == 1
+        graph.operations().find { it.location().line() == 24 }.reachingDefinitionIds().size() == 1
+
+        and:
+        def uaf = results.find {
+            it.sequence() == DynamicObjectSequenceResult.Sequence.FIELD_READ_AFTER_FREE &&
+                it.target().location().line() == 24
+        }
+        uaf != null
+        uaf.status() == DynamicObjectSequenceResult.Status.CONFIRMED
+        uaf.finalTarget() == new TargetPoint(
+            "inspect", new SourceLocation(source.toString(), 24, 18))
+
+        when: "the final operation is selected through the unchanged one-target request"
+        def selected = frontend.analyze(new SourceAnalysisRequest(source, uaf.finalTarget()))
+
+        then:
+        selected instanceof SourceAnalysisResult.Success
+        ((SourceAnalysisResult.Success) selected).slice().target().point() == uaf.finalTarget()
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "preserves aliases reassignments branches unreachable code and unsupported expressions"() {
+        given:
+        def source = Path.of(
+            "src/test/resources/frontend/operation_sequences.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def graph = frontend.inspect(new OperationFlowRequest(source, "inspect_sequences"))
+        def results = new DynamicObjectSequenceAnalyzer().analyze(graph)
+
+        then: "the direct alias identifies the same value for UAF and double-free"
+        results.any {
+            it.sequence() == DynamicObjectSequenceResult.Sequence.FIELD_READ_AFTER_FREE &&
+                it.target().location().line() == 13 &&
+                it.status() == DynamicObjectSequenceResult.Status.CONFIRMED
+        }
+        results.any {
+            it.sequence() == DynamicObjectSequenceResult.Sequence.DOUBLE_FREE &&
+                it.target().location().line() == 14 &&
+                it.status() == DynamicObjectSequenceResult.Status.CONFIRMED
+        }
+
+        and: "reassignment gives source a new value without inventing disequality"
+        def reassignedRead = graph.operations().find {
+            it.kind().name() == "FIELD_READ" && it.location().line() == 17
+        }
+        reassignedRead.reachingDefinitionIds().size() == 1
+        !results.any {
+            it.target().id() == reassignedRead.id() &&
+                it.first().location().line() in [12, 14] &&
+                it.status() == DynamicObjectSequenceResult.Status.CONFIRMED
+        }
+        results.any {
+            it.target().id() == reassignedRead.id() &&
+                it.first().location().line() in [12, 14] &&
+                it.status() == DynamicObjectSequenceResult.Status.POTENTIAL
+        }
+
+        and: "independent branches expose only a potential free-to-read order"
+        results.any {
+            it.sequence() == DynamicObjectSequenceResult.Sequence.FIELD_READ_AFTER_FREE &&
+                it.first().location().line() == 20 &&
+                it.target().location().line() == 22 &&
+                it.status() == DynamicObjectSequenceResult.Status.POTENTIAL
+        }
+
+        and: "dead and unsupported operations remain visible without becoming confirmed sequences"
+        graph.operations().findAll { it.location().line() in [28, 29] }
+            .every { !it.entryReachable() }
+        graph.operations().find { it.location().line() == 24 && it.code().startsWith("free") }
+            .reason() == "COMPLEX_FREE_ARGUMENT"
+        graph.operations().find { it.location().line() == 25 && it.code().contains("->value") }
+            .reason() == "COMPLEX_FIELD_BASE"
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "discovers only supported targets and exports a selected free separately"() {
+        given:
+        def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def catalog = frontend.discover(new OperationCatalogRequest(source))
+
+        then:
+        catalog.candidates()*.kind() == [
+            OperationCandidate.Kind.FIELD_READ,
+            OperationCandidate.Kind.FIELD_READ,
+            OperationCandidate.Kind.FREE,
+            OperationCandidate.Kind.FIELD_READ
+        ]
+        catalog.candidates()*.target()*.location()*.line() == [14, 19, 22, 24]
+        catalog.candidates()*.target()*.location()*.column() == [20, 9, 5, 18]
+        catalog.candidates().findAll { it instanceof OperationCandidate.FieldRead }
+            .collect { [(it as OperationCandidate.FieldRead).baseSymbol(),
+                        (it as OperationCandidate.FieldRead).fieldName()] } == [
+                ["head", "next"],
+                ["second", "value"],
+                ["second", "value"]
+            ]
+        def free = (OperationCandidate.Free) catalog.candidates()[2]
+        free.argumentSymbol() == "second"
+
+        when: "the candidate is selected for the existing one-target slice contract"
+        def result = frontend.analyze(new SourceAnalysisRequest(source, free.target()))
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        slice.target().point() == free.target()
+        slice.nodes().count { it.kind() == CpgNode.Kind.TARGET } == 1
+        def freeCall = slice.nodes().find { it.kind() == CpgNode.Kind.TARGET }.call()
+        freeCall.name() == "free"
+        freeCall.kind() == CpgNode.CallKind.FREE
+
+        when: "a discovered field read is selected"
+        def fieldRead = catalog.candidates().last()
+        def fieldResult = frontend.analyze(
+            new SourceAnalysisRequest(source, fieldRead.target()))
+
+        then:
+        fieldResult instanceof SourceAnalysisResult.Success
+        ((SourceAnalysisResult.Success) fieldResult).slice().target().point() ==
+            fieldRead.target()
+
+        when: "field writes are considered on another source"
+        def storeSource = Path.of("examples/source/runtime_store_cell.c").toAbsolutePath()
+        def storeCatalog = frontend.discover(new OperationCatalogRequest(storeSource))
+
+        then:
+        storeCatalog.candidates()*.kind() == [OperationCandidate.Kind.FIELD_READ]
+        storeCatalog.candidates()*.target()*.location()*.line() == [15]
+        ((OperationCandidate.FieldRead) storeCatalog.candidates().first()).fieldName() == "value"
+
+        when: "a user-defined function named free is considered"
+        def userFreeSource = Path.of(
+            "src/test/resources/frontend/user_defined_free.c").toAbsolutePath()
+        def userFreeCatalog = frontend.discover(new OperationCatalogRequest(userFreeSource))
+
+        then:
+        userFreeCatalog.candidates().isEmpty()
+
+        when: "the same function is exported as operation flow"
+        def userFreeGraph = frontend.inspect(
+            new OperationFlowRequest(userFreeSource, "inspect_user_free"))
+
+        then:
+        userFreeGraph.operations().size() == 1
+        def userFree = userFreeGraph.operations().first()
+        userFree.kind() == OperationFlowGraph.Operation.Kind.FREE
+        userFree.support() == OperationFlowGraph.Operation.Support.UNSUPPORTED
+        userFree.location().line() == 10
+        userFree.reason() == "NON_EXTERNAL_FREE"
+
+        when: "unevaluated, unreachable, and header operations are considered"
+        def edgeSource = Path.of(
+            "src/test/resources/frontend/discovery_edges.c").toAbsolutePath()
+        def edgeCatalog = frontend.discover(new OperationCatalogRequest(edgeSource))
+
+        then:
+        edgeCatalog.candidates()*.kind() == [
+            OperationCandidate.Kind.FIELD_READ,
+            OperationCandidate.Kind.FIELD_READ,
+            OperationCandidate.Kind.FREE,
+            OperationCandidate.Kind.FREE
+        ]
+        edgeCatalog.candidates()*.target()*.function() == [
+            "inspect_edges",
+            "inspect_named_null",
+            "inspect_named_null_free",
+            "inspect_null_name_free"
+        ]
+        edgeCatalog.candidates()*.target()*.location()*.line() == [10, 23, 27, 17]
+        def edgeRead = (OperationCandidate.FieldRead) edgeCatalog.candidates().first()
+        edgeRead.baseSymbol() == "NOT_NULL"
+        edgeRead.fieldName() == "value"
+        def edgeFree = (OperationCandidate.Free) edgeCatalog.candidates().last()
+        edgeFree.argumentSymbol() == "NOT_NULL"
+        def namedNullRead = (OperationCandidate.FieldRead) edgeCatalog.candidates()[1]
+        namedNullRead.baseSymbol() == "NULL"
+        def namedNullFree = (OperationCandidate.Free) edgeCatalog.candidates()[2]
+        namedNullFree.argumentSymbol() == "NULL"
+
+        when: "NOT_NULL candidates are exported"
+        def edgeReadResult = frontend.analyze(
+            new SourceAnalysisRequest(edgeSource, edgeRead.target()))
+        def edgeFreeResult = frontend.analyze(
+            new SourceAnalysisRequest(edgeSource, edgeFree.target()))
+        def namedNullReadResult = frontend.analyze(
+            new SourceAnalysisRequest(edgeSource, namedNullRead.target()))
+        def namedNullFreeResult = frontend.analyze(
+            new SourceAnalysisRequest(edgeSource, namedNullFree.target()))
+
+        then:
+        edgeReadResult instanceof SourceAnalysisResult.Success
+        edgeFreeResult instanceof SourceAnalysisResult.Success
+        namedNullReadResult instanceof SourceAnalysisResult.Success
+        namedNullFreeResult instanceof SourceAnalysisResult.Success
+        ((SourceAnalysisResult.Success) edgeReadResult).slice().target().point() ==
+            edgeRead.target()
+        ((SourceAnalysisResult.Success) edgeFreeResult).slice().target().point() ==
+            edgeFree.target()
+        ((SourceAnalysisResult.Success) namedNullReadResult).slice().target().point() ==
+            namedNullRead.target()
+        ((SourceAnalysisResult.Success) namedNullFreeResult).slice().target().point() ==
+            namedNullFree.target()
+    }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
     def "exports a version 1 slice from an arbitrary struct C source"() {
@@ -83,7 +442,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def path = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
-            path, structure, entryPointerSymbolId(slice, path))
+            path, structure, ENTRY_POINTERS.resolve(slice, path).symbolId())
         def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
@@ -186,7 +545,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
-            extracted, structure, entryPointerSymbolId(slice, extracted))
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
         def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
@@ -236,7 +595,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
-            extracted, structure, entryPointerSymbolId(slice, extracted))
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
         def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
@@ -270,7 +629,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
         def translated = new CpgToPathTranslator().translate(
-            extracted, structure, entryPointerSymbolId(slice, extracted))
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
         def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
@@ -298,7 +657,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
         new CpgToPathTranslator().translate(
-            extracted, structure, entryPointerSymbolId(slice, extracted))
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -325,7 +684,7 @@ class JoernIntegrationSpec extends Specification {
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
         new CpgToPathTranslator().translate(
-            extracted, structure, entryPointerSymbolId(slice, extracted))
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -333,13 +692,4 @@ class JoernIntegrationSpec extends Specification {
         error.reason() == UnsupportedCpgTranslationException.Reason.UNSUPPORTED_MEMORY_OPERATION
     }
 
-    private static String entryPointerSymbolId(def slice, def path) {
-        def parameter = slice.method().parameters().find { it.pointerDepth() == 1 }
-        assert parameter != null
-        def symbols = path.elements().collectMany { it.definitions() + it.uses() }
-            .findAll { it.declarationId() == parameter.id() }
-            .unique { it.id() }
-        assert symbols.size() == 1
-        symbols.first().id()
-    }
 }

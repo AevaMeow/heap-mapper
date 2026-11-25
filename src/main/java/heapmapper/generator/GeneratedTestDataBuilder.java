@@ -134,12 +134,16 @@ public final class GeneratedTestDataBuilder {
             }
         }
         int lastIndex = path.document().operations().size() - 1;
-        if (!targets.equals(List.of(lastIndex))
-                || !(path.document().operations().get(lastIndex)
-                        instanceof PathOperation.Deref)) {
+        if (!targets.equals(List.of(lastIndex))) {
             throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
-                    "path must end with exactly one target dereference", path,
+                    "path must end with exactly one target operation", path,
                     targets.isEmpty() ? null : targets.getFirst());
+        }
+        PathOperation targetOperation = path.document().operations().get(lastIndex);
+        if (!(targetOperation instanceof PathOperation.Deref)
+                && !(targetOperation instanceof PathOperation.Free)) {
+            throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
+                    "target operation must be a dereference or free", path, lastIndex);
         }
 
         var preflight = new PointerPreflight();
@@ -177,9 +181,11 @@ public final class GeneratedTestDataBuilder {
                     preflight.assign(normalized, normalize(rhs));
                 }
                 case PathOperation.Free(var variable) -> {
-                    if (phase != OperationPhase.RUNTIME_PATH_OPERATION) {
+                    if (phase != OperationPhase.RUNTIME_PATH_OPERATION
+                            && phase != OperationPhase.TARGET_OPERATION) {
                         throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
-                                "free is supported only as a runtime path operation", path, index);
+                                "free is supported only as a runtime or target operation",
+                                path, index);
                     }
                     preflight.markKnown(normalize(variable));
                 }

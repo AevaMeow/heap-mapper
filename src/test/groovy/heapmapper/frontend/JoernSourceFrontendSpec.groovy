@@ -1,6 +1,7 @@
 package heapmapper.frontend
 
 import heapmapper.cpg.SourceLocation
+import heapmapper.cpg.OperationCandidate
 import heapmapper.cpg.TargetPoint
 import spock.lang.Specification
 
@@ -29,7 +30,7 @@ class JoernSourceFrontendSpec extends Specification {
         def source = temporaryDirectory.resolve("artifact.c")
         Files.writeString(source, "int inspect_artifact(void *root) { return 0; }\n")
         def fixture = temporaryDirectory.resolve("slice.json")
-        Files.writeString(fixture, minimalSlice())
+        Files.writeString(fixture, minimalSlice(source))
         def invocation = temporaryDirectory.resolve("joern-arguments.txt")
         def joernParse = executable("joern-parse", '''#!/bin/sh
             set -eu
@@ -114,6 +115,107 @@ class JoernSourceFrontendSpec extends Specification {
         error.message.contains("frontend exploded")
     }
 
+    def "runs target discovery out of process and reads its versioned catalog"() {
+        given:
+        def source = temporaryDirectory.resolve("artifact.c")
+        Files.writeString(source, "int inspect_artifact(void *root) { return 0; }\n")
+        def fixture = temporaryDirectory.resolve("operation-catalog.json")
+        Files.writeString(fixture, minimalCatalog(source))
+        def invocation = temporaryDirectory.resolve("discovery-arguments.txt")
+        def joernParse = executable("joern-parse", '''#!/bin/sh
+            set -eu
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then
+                shift
+                output="$1"
+              fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        def joern = executable("joern", """#!/bin/sh
+            set -eu
+            output=""
+            printf '%s\\n' "\$@" > '${invocation}'
+            for argument in "\$@"; do
+              case "\$argument" in
+                outputFile=*) output="\${argument#outputFile=}" ;;
+              esac
+            done
+            cp '${fixture}' "\$output"
+        """.stripIndent())
+        def frontend = new JoernSourceFrontend(
+            joernParse,
+            joern,
+            Duration.ofSeconds(5)
+        )
+
+        when:
+        def catalog = frontend.discover(new OperationCatalogRequest(source))
+
+        then:
+        catalog.candidates().size() == 1
+        def candidate = (OperationCandidate.FieldRead) catalog.candidates().first()
+        candidate.target() == new TargetPoint(
+            "inspect_artifact", new SourceLocation(source.toString(), 10, 16))
+        candidate.baseSymbol() == "root"
+        candidate.fieldName() == "payload"
+
+        and:
+        def arguments = Files.readAllLines(invocation)
+        arguments.contains("sourceFile=${source.toAbsolutePath().normalize()}".toString())
+        arguments.any { it.startsWith("outputFile=") }
+        arguments.any { it.endsWith("discover-operation-candidates.sc") }
+    }
+
+    def "runs method operation flow export out of process"() {
+        given:
+        def source = temporaryDirectory.resolve("artifact.c")
+        Files.writeString(source, "void inspect(void *root) {}\n")
+        def fixture = temporaryDirectory.resolve("operation-flow.json")
+        Files.writeString(fixture, minimalOperationFlow(source))
+        def invocation = temporaryDirectory.resolve("flow-arguments.txt")
+        def joernParse = executable("joern-parse", '''#!/bin/sh
+            set -eu
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then
+                shift
+                output="$1"
+              fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        def joern = executable("joern", """#!/bin/sh
+            set -eu
+            output=""
+            printf '%s\\n' "\$@" > '${invocation}'
+            for argument in "\$@"; do
+              case "\$argument" in
+                outputFile=*) output="\${argument#outputFile=}" ;;
+              esac
+            done
+            cp '${fixture}' "\$output"
+        """.stripIndent())
+        def frontend = new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+
+        when:
+        def graph = frontend.inspect(new OperationFlowRequest(source, "inspect"))
+
+        then:
+        graph.method().name() == "inspect"
+        graph.operations()*.kind() == [heapmapper.cpg.OperationFlowGraph.Operation.Kind.FIELD_READ]
+
+        and:
+        def arguments = Files.readAllLines(invocation)
+        arguments.contains("functionName=inspect")
+        arguments.contains("sourceFile=${source.toAbsolutePath().normalize()}".toString())
+        arguments.any { it.startsWith("outputFile=") }
+        arguments.any { it.endsWith("export-operation-flow.sc") }
+    }
+
     private Path executable(String name, String contents) {
         def path = temporaryDirectory.resolve(name)
         Files.writeString(path, contents)
@@ -121,13 +223,13 @@ class JoernSourceFrontendSpec extends Specification {
         path
     }
 
-    private static String minimalSlice() {
-        '''
+    private static String minimalSlice(Path source) {
+        """
         {
           "schema_version": 1,
           "target": {
             "function": "inspect_artifact",
-            "location": {"file": "artifact.c", "line": 10, "column": 16},
+            "location": {"file": "${source}", "line": 10, "column": 16},
             "node_id": "node:target"
           },
           "method": {
@@ -201,7 +303,7 @@ class JoernSourceFrontendSpec extends Specification {
               "kind": "TARGET",
               "code": "root->payload",
               "type_id": "builtin:int",
-              "location": {"file": "artifact.c", "line": 10, "column": 16},
+              "location": {"file": "${source}", "line": 10, "column": 16},
               "definitions": [],
               "uses": [
                 {
@@ -240,6 +342,87 @@ class JoernSourceFrontendSpec extends Specification {
             }
           ]
         }
-        '''.stripIndent()
+        """.stripIndent()
+    }
+
+    private static String minimalCatalog(Path source) {
+        """
+        {
+          "schema_version": 1,
+          "candidates": [
+            {
+              "kind": "FIELD_READ",
+              "function": "inspect_artifact",
+              "location": {
+                "file": "${source.toAbsolutePath().normalize()}",
+                "line": 10,
+                "column": 16
+              },
+              "code": "root->payload",
+              "base_symbol": "root",
+              "field_name": "payload"
+            }
+          ]
+        }
+        """.stripIndent()
+    }
+
+    private static String minimalOperationFlow(Path source) {
+        """
+        {
+          "schema_version": 1,
+          "source_file": "${source.toAbsolutePath().normalize()}",
+          "method": {
+            "id": "method:inspect",
+            "name": "inspect",
+            "full_name": "inspect",
+            "location": {"file": "${source}", "line": 1, "column": 1},
+            "entry_id": "cfg:entry",
+            "exit_id": "cfg:exit"
+          },
+          "symbols": [
+            {
+              "id": "symbol:root",
+              "declaration_cpg_id": "node:root",
+              "kind": "PARAMETER",
+              "name": "root",
+              "type_name": "Artifact*",
+              "pointer_depth": 1,
+              "location": {"file": "${source}", "line": 1, "column": 14}
+            }
+          ],
+          "definitions": [
+            {
+              "id": "definition:root",
+              "definition_cpg_id": "node:root",
+              "symbol_id": "symbol:root",
+              "origin": "PARAMETER_INPUT",
+              "source_definition_ids": [],
+              "producer_operation_id": null
+            }
+          ],
+          "operations": [
+            {
+              "id": "operation:read",
+              "cpg_node_id": "node:read",
+              "kind": "FIELD_READ",
+              "support": "SUPPORTED",
+              "code": "root->value",
+              "location": {"file": "${source}", "line": 1, "column": 20},
+              "entry_reachable": true,
+              "operand_symbol_id": "symbol:root",
+              "reaching_definition_ids": ["definition:root"],
+              "field_name": "value",
+              "defined_symbol_id": null,
+              "produced_definition_id": null,
+              "reason": null
+            }
+          ],
+          "cfg_edges": [
+            {"source_id": "cfg:entry", "target_id": "operation:read", "branch": "NONE"},
+            {"source_id": "operation:read", "target_id": "cfg:exit", "branch": "NONE"}
+          ]
+        }
+        """.stripIndent()
     }
 }

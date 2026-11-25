@@ -224,6 +224,56 @@ class GeneratedTestDataSpec extends Specification {
             ["object_1", "object_2"] as Set
     }
 
+    def "target free preserves a linked input heap and releases one object during replay"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            assign("second", "p.next"),
+            con("second != NULL"),
+            deref("second.key"),
+            new PathOperation.Free("second")
+        ], [initial(), runtime(), runtime(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+        def data = result.testData()
+        def secondAddress = result.mapping().env()["second"]
+
+        then:
+        result.mapping().status() == ResultStatus.SAFE
+        result.mapping().nodeStates()[result.mapping().env()["p"]] == "allocated"
+        result.mapping().nodeStates()[secondAddress] == "freed"
+        data.objects()*.id() == ["object_1", "object_2"]
+        reference(data.objects()[0].pointerFields()["next"]).objectId() == "object_2"
+        reference(data.root()).objectId() == "object_1"
+        data.metadata().replayStatus() == ResultStatus.SAFE
+        data.metadata().terminalOperationIndex() == null
+        data.metadata().witnessPseudoAddresses()["object_2"] == secondAddress
+    }
+
+    def "validator reproduces double free when free is the selected target"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            new PathOperation.Free("p"),
+            new PathOperation.Free("p")
+        ], [initial(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+        def data = result.testData()
+
+        then:
+        result.mapping().status() == ResultStatus.VIOLATION
+        result.mapping().violationKind() == ViolationKind.DOUBLE_FREE
+        result.mapping().terminalOperationIndex() == 2
+        result.mapping().nodeStates()[result.mapping().env()["p"]] == "freed"
+        data.objects()*.id() == ["object_1"]
+        reference(data.root()).objectId() == "object_1"
+        data.metadata().replayViolationKind() == ViolationKind.DOUBLE_FREE
+        data.metadata().terminalOperationIndex() == 2
+    }
+
     def "rejects runtime pointer-field store before backend replay"() {
         given:
         def path = path([
@@ -279,11 +329,16 @@ class GeneratedTestDataSpec extends Specification {
         def multipleTargets = path([
             con("p != NULL"), deref("p.key"), deref("p.key")
         ], [initial(), target(), target()])
+        def unsupportedTarget = path([
+            con("p != NULL"), assign("alias", "p")
+        ], [initial(), target()])
 
         expect:
         new GeneratedTestDataGenerator().generate(missingTarget).reasonCode() ==
             "UNSUPPORTED_OPERATION_PHASE"
         new GeneratedTestDataGenerator().generate(multipleTargets).reasonCode() ==
+            "UNSUPPORTED_OPERATION_PHASE"
+        new GeneratedTestDataGenerator().generate(unsupportedTarget).reasonCode() ==
             "UNSUPPORTED_OPERATION_PHASE"
     }
 

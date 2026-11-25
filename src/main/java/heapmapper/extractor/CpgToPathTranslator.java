@@ -723,6 +723,9 @@ public final class CpgToPathTranslator {
 
     private static PathOperation translateTarget(CpgPathElement element, Context context) {
         if (element.call() != null) {
+            if (element.call().kind() == CpgNode.CallKind.FREE) {
+                return translateDeallocation(element, context);
+            }
             throw unsupported(Reason.UNSUPPORTED_EXPRESSION, element,
                     "backend IR cannot represent a target call");
         }
@@ -912,8 +915,9 @@ public final class CpgToPathTranslator {
                     "runtime CPG assignment " + element.nodeId();
             case PathOperation.Malloc ignored ->
                     "runtime CPG allocation " + element.nodeId();
-            case PathOperation.Free ignored ->
-                    "runtime CPG deallocation " + element.nodeId();
+            case PathOperation.Free ignored -> element.kind() == CpgPathElement.Kind.TARGET
+                    ? "selected CPG target " + element.nodeId()
+                    : "runtime CPG deallocation " + element.nodeId();
             case PathOperation.Deref ignored -> element.kind() == CpgPathElement.Kind.TARGET
                     ? "selected CPG target " + element.nodeId()
                     : "runtime CPG field read " + element.nodeId();
