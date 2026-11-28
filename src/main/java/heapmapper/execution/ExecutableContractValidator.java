@@ -181,6 +181,7 @@ final class ExecutableContractValidator {
         CpgNode.Call call = target.call();
         if (call.kind() != CpgNode.CallKind.FREE
                 || !"free".equals(call.name())
+                || !"free".equals(call.fullName())
                 || call.argumentSymbolIds().size() != 1) {
             throw unsupported("target call must be direct standard free with one argument");
         }
@@ -197,7 +198,9 @@ final class ExecutableContractValidator {
         if (target.uses().size() != 1 || !target.uses().getFirst().id().equals(argumentId)) {
             throw unsupported("target free must use exactly its structured argument symbol");
         }
-        if (target.typeId() != null && !"builtin:void".equals(target.typeId())) {
+        if (target.typeId() != null
+                && !"builtin:void".equals(target.typeId())
+                && !"unresolved:ANY".equals(target.typeId())) {
             throw unsupported("target free result type must be builtin:void");
         }
         return new FreeTarget(argument);

@@ -16,6 +16,7 @@ import heapmapper.extractor.DynamicObjectSequenceResult
 import heapmapper.extractor.EntryPointerSymbolResolver
 import heapmapper.extractor.OperationPhase
 import heapmapper.extractor.UnsupportedCpgTranslationException
+import heapmapper.execution.ExecutableTestResult
 import heapmapper.generator.GeneratedTestData
 import heapmapper.generator.GeneratedTestDataGenerator
 import heapmapper.generator.TestDataGenerationResult
@@ -25,6 +26,8 @@ import heapmapper.model.ResultStatus
 import heapmapper.model.ViolationKind
 import heapmapper.pipeline.SourceTargetBatchOrchestrator
 import heapmapper.pipeline.SourceTargetBatchResult
+import heapmapper.pipeline.SourceTargetExecutionOrchestrator
+import heapmapper.pipeline.SourceTargetExecutionResult
 import spock.lang.Requires
 import spock.lang.Specification
 
@@ -80,8 +83,9 @@ class JoernIntegrationSpec extends Specification {
         !Files.exists(workspace)
     }
 
-    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
-    def "generates independent test data for multiple targets from one real CPG"() {
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null &&
+        Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "generates and executes multiple targets independently from one real CPG"() {
         given:
         def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()
         def frontend = new JoernSourceFrontend(
@@ -97,6 +101,7 @@ class JoernIntegrationSpec extends Specification {
             generated = new SourceTargetBatchOrchestrator().process(
                 session.analyzeAll(targets))
         }
+        def executed = new SourceTargetExecutionOrchestrator().process(generated)
 
         then:
         generated.entries()*.target()*.location()*.line() == [22, 24]
@@ -111,6 +116,32 @@ class JoernIntegrationSpec extends Specification {
         generated.entries()[1].artifacts().mappingResult().violationKind() ==
             ViolationKind.USE_AFTER_FREE
         generated.entries()*.generatedStructureSize()*.objectCount() == [2, 2]
+
+        and: "execution observations remain target-specific"
+        executed.entries()*.target() == generated.entries()*.target()
+        executed.entries()*.status().unique() == [
+            SourceTargetExecutionResult.Status.EXECUTED]
+        executed.entries()*.compilationStatus().unique() == [
+            SourceTargetExecutionResult.CompilationStatus.SUCCEEDED]
+        executed.entries()*.runStatus().unique() == [
+            SourceTargetExecutionResult.RunStatus.COMPLETED]
+        executed.entries()*.targetReachStatus().unique() == [
+            SourceTargetExecutionResult.TargetReachStatus.REACHED]
+        executed.entries()*.pathVerificationStatus().unique() == [
+            SourceTargetExecutionResult.PathVerificationStatus.PATH_NOT_VERIFIED]
+        executed.entries()*.execution()*.status() == [
+            ExecutableTestResult.Status.UNRELATED_ASAN_ERROR,
+            ExecutableTestResult.Status.TARGET_ASAN_ERROR
+        ]
+        executed.entries()*.sanitizerStatus().unique() == [
+            SourceTargetExecutionResult.SanitizerStatus.REPORTED]
+        executed.entries()*.diagnosticCorrelation() == [
+            SourceTargetExecutionResult.DiagnosticCorrelation.NOT_MATCHED_TARGET,
+            SourceTargetExecutionResult.DiagnosticCorrelation.MATCHED_TARGET
+        ]
+        executed.entries()[1].execution().sanitizerViolationKind() ==
+            ViolationKind.USE_AFTER_FREE
+        executed.entries()[1].execution().expectedDiagnosticMatched()
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
@@ -527,7 +558,8 @@ class JoernIntegrationSpec extends Specification {
             ["object_1", "object_2"] as Set
     }
 
-    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null &&
+        Files.isExecutable(Path.of("/usr/bin/clang")) })
     def "translates a fully supported guarded source path for AddressMapper"() {
         given:
         def source = Path.of("examples/source/guarded_cell.c").toAbsolutePath()
@@ -547,6 +579,12 @@ class JoernIntegrationSpec extends Specification {
         def translated = new CpgToPathTranslator().translate(
             extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
         def generation = new GeneratedTestDataGenerator().generate(translated)
+        def prepared = new SourceTargetBatchOrchestrator().process(
+            new JoernSliceBatchResult([
+                new JoernSliceBatchResult.Success(target, slice)
+            ]))
+        def executed = new SourceTargetExecutionOrchestrator().process(prepared)
+            .entries().first()
 
         then:
         result instanceof SourceAnalysisResult.Success
@@ -575,6 +613,18 @@ class JoernIntegrationSpec extends Specification {
         mapping.numericValues()[mapping.env()["head"]]["value"] == 7
         generated.objects()*.id() == ["object_1", "object_2"]
         generated.objects()[0].scalarFields()["value"].value() == 7
+
+        and: "the batch execution reaches the selected operation without proving the full path"
+        executed.preparationStatus() == SourceTargetBatchResult.Status.GENERATED
+        executed.execution().status() == ExecutableTestResult.Status.TARGET_REACHED
+        executed.target() == target
+        executed.targetReachStatus() == SourceTargetExecutionResult.TargetReachStatus.REACHED
+        executed.pathVerificationStatus() ==
+            SourceTargetExecutionResult.PathVerificationStatus.PATH_NOT_VERIFIED
+        executed.sanitizerStatus() ==
+            SourceTargetExecutionResult.SanitizerStatus.NOT_REPORTED
+        executed.diagnosticCorrelation() ==
+            SourceTargetExecutionResult.DiagnosticCorrelation.NO_DIAGNOSTIC
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })

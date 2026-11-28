@@ -88,6 +88,76 @@ class ExecutableStageSpec extends Specification {
         Files.readAllBytes(source) == original
     }
 
+    def "accepts an unresolved Joern result type for AST-confirmed standard free"() {
+        given:
+        def source = fixture("free_linked.c")
+        def data = linkedFreeData(source, 10, 5)
+
+        when:
+        def result = stage().execute(
+            freeRequest(source, 10, 5, data, true, false, "unresolved:ANY"))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.expectedDiagnosticMatched()
+    }
+
+    def "rejects a user-defined function named free despite unresolved Joern type"() {
+        given:
+        def source = fixture("user_defined_free.c")
+
+        when:
+        def result = stage().execute(
+            freeRequest(source, 11, 5, safeData(source, 11, 5), false, false,
+                "unresolved:ANY"))
+
+        then:
+        result.status() == ExecutableTestResult.Status.UNSUPPORTED
+        result.diagnostic() == "target free resolves to a user-defined function"
+    }
+
+    def "uses the declaration linked from the target free call"() {
+        given:
+        def source = fixture("free_with_unrelated_user_free.cpp")
+
+        when:
+        def result = stage().execute(
+            freeRequest(source, 15, 5, safeData(source, 15, 5), false, false,
+                "unresolved:ANY"))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.expectedDiagnosticMatched()
+    }
+
+    def "rejects free when the linked declaration has unknown provenance"() {
+        given:
+        def source = fixture("declared_free.c")
+
+        when:
+        def result = stage().execute(
+            freeRequest(source, 9, 5, safeData(source, 9, 5), false, false,
+                "unresolved:ANY"))
+
+        then:
+        result.status() == ExecutableTestResult.Status.UNSUPPORTED
+        result.diagnostic() == "target free declaration has unknown library provenance"
+    }
+
+    def "still rejects a non-void resolved type for standard free"() {
+        given:
+        def source = fixture("free_linked.c")
+
+        when:
+        def result = stage().execute(
+            freeRequest(source, 10, 5, safeData(source, 10, 5), false, false,
+                "builtin:int"))
+
+        then:
+        result.status() == ExecutableTestResult.Status.UNSUPPORTED
+        result.diagnostic() == "target free result type must be builtin:void"
+    }
+
     def "correlates target double free with the first source frame after interceptor"() {
         given:
         def source = fixture("double_free.c")
@@ -317,10 +387,11 @@ class ExecutableStageSpec extends Specification {
         int column,
         GeneratedTestData data,
         boolean aliasTarget,
-        boolean priorFree
+        boolean priorFree,
+        String targetType = "builtin:void"
     ) {
         new ExecutableTestRequest(
-            source, freeSlice(source, line, column, aliasTarget, priorFree), data)
+            source, freeSlice(source, line, column, aliasTarget, priorFree, targetType), data)
     }
 
     private static CpgSlice slice(
@@ -375,7 +446,8 @@ class ExecutableStageSpec extends Specification {
         int line,
         int column,
         boolean aliasTarget,
-        boolean priorFree
+        boolean priorFree,
+        String targetType
     ) {
         def file = source.toString()
         def targetLocation = new SourceLocation(file, line, column)
@@ -411,7 +483,7 @@ class ExecutableStageSpec extends Specification {
         }
         def target = new CpgNode(
             "node:target", CpgNode.Kind.TARGET, "free(${argument.name()})".toString(),
-            "builtin:void", targetLocation, [], [argument], [], null,
+            targetType, targetLocation, [], [argument], [], null,
             new CpgNode.Call(
                 "free", "free", CpgNode.CallKind.FREE, [argument.id()]))
         nodes << target

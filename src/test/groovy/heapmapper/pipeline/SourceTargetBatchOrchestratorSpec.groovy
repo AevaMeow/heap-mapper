@@ -13,10 +13,13 @@ import heapmapper.extractor.CpgPathExtractor
 import heapmapper.extractor.CpgStructureExtractor
 import heapmapper.extractor.CpgToPathTranslator
 import heapmapper.extractor.EntryPointerSymbolResolver
+import heapmapper.execution.ExecutableTestRequest
+import heapmapper.execution.ExecutableTestResult
 import heapmapper.frontend.JoernSliceBatchResult
 import heapmapper.generator.GeneratedTestDataGenerator
 import heapmapper.generator.TestDataGenerationResult
 import heapmapper.model.ResultStatus
+import heapmapper.model.ViolationKind
 import spock.lang.Specification
 
 import java.nio.file.Path
@@ -224,6 +227,188 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
         result.artifacts().extractedPath().target() == slice.target().point()
     }
 
+    def "executes generated targets independently and preserves preparation order"() {
+        given:
+        def first = supportedSlice(12)
+        def second = supportedSlice(22)
+        def prepared = orchestrator.process(batch(success(first), success(second)))
+        def requests = []
+        def responses = [
+            execution(ExecutableTestResult.Status.TARGET_REACHED, true, null, true),
+            execution(ExecutableTestResult.Status.TARGET_ASAN_ERROR, true,
+                ViolationKind.USE_AFTER_FREE, true)
+        ]
+        def executor = { request ->
+            requests << request
+            responses.removeFirst()
+        } as SourceTargetExecutionOrchestrator.Executor
+
+        when:
+        def results = new SourceTargetExecutionOrchestrator(executor)
+            .process(prepared).entries()
+
+        then:
+        results*.target() == prepared.entries()*.target()
+        results*.targetId() == ["node:target:12", "node:target:22"]
+        results*.preparationStatus() == [Status.GENERATED, Status.GENERATED]
+        results*.status() == [
+            SourceTargetExecutionResult.Status.EXECUTED,
+            SourceTargetExecutionResult.Status.EXECUTED
+        ]
+        results*.compilationStatus().unique() == [
+            SourceTargetExecutionResult.CompilationStatus.SUCCEEDED]
+        results*.runStatus().unique() == [SourceTargetExecutionResult.RunStatus.COMPLETED]
+        results*.targetReachStatus().unique() == [
+            SourceTargetExecutionResult.TargetReachStatus.REACHED]
+        results*.pathVerificationStatus().unique() == [
+            SourceTargetExecutionResult.PathVerificationStatus.PATH_NOT_VERIFIED]
+        results*.sanitizerStatus() == [
+            SourceTargetExecutionResult.SanitizerStatus.NOT_REPORTED,
+            SourceTargetExecutionResult.SanitizerStatus.REPORTED
+        ]
+        results*.diagnosticCorrelation() == [
+            SourceTargetExecutionResult.DiagnosticCorrelation.NO_DIAGNOSTIC,
+            SourceTargetExecutionResult.DiagnosticCorrelation.MATCHED_TARGET
+        ]
+        results*.generatedObjectCount() == [1, 1]
+        requests*.source()*.toString() == [FILE, FILE]
+        requests*.slice() == [first, second]
+        results.every { !it.executionTime().negative && !it.processingTime().negative }
+    }
+
+    def "skips failed preparation results and reports their original reasons"() {
+        given:
+        def generated = supportedSlice(42)
+        def exportFailure = target(32)
+        def prepared = orchestrator.process(batch(
+            success(unsatisfiableSlice(12)),
+            success(translationFailureSlice(22)),
+            new JoernSliceBatchResult.Failure(
+                exportFailure, "EXPORT_FAILED", "Joern failed"),
+            success(generated)
+        ))
+        def requests = []
+        def executor = { request ->
+            requests << request
+            execution(ExecutableTestResult.Status.TARGET_REACHED, true, null, true)
+        } as SourceTargetExecutionOrchestrator.Executor
+
+        when:
+        def results = new SourceTargetExecutionOrchestrator(executor)
+            .process(prepared).entries()
+
+        then:
+        results*.preparationStatus() == [
+            Status.UNSAT, Status.UNSUPPORTED, Status.TECHNICAL_FAILURE, Status.GENERATED
+        ]
+        results*.status() == [
+            SourceTargetExecutionResult.Status.SKIPPED,
+            SourceTargetExecutionResult.Status.SKIPPED,
+            SourceTargetExecutionResult.Status.SKIPPED,
+            SourceTargetExecutionResult.Status.EXECUTED
+        ]
+        results[0..2].every {
+            it.execution() == null &&
+                it.compilationStatus() ==
+                    SourceTargetExecutionResult.CompilationStatus.NOT_ATTEMPTED &&
+                it.runStatus() == SourceTargetExecutionResult.RunStatus.NOT_ATTEMPTED &&
+                it.pathVerificationStatus() ==
+                    SourceTargetExecutionResult.PathVerificationStatus.NOT_ATTEMPTED &&
+                it.executionTime() == Duration.ZERO
+        }
+        results[0..2]*.diagnostic() == prepared.entries()[0..2]*.diagnostic()
+        requests.size() == 1
+        requests.first().slice() == generated
+    }
+
+    def "continues after one executable-stage failure"() {
+        given:
+        def first = supportedSlice(12)
+        def second = supportedSlice(22)
+        def third = supportedSlice(32)
+        def prepared = orchestrator.process(batch(
+            success(first), success(second), success(third)))
+        int invocation = 0
+        def executor = { request ->
+            invocation++
+            if (invocation == 1) {
+                return execution(ExecutableTestResult.Status.COMPILE_ERROR)
+            }
+            if (invocation == 2) {
+                throw new IllegalStateException("isolated executor failure")
+            }
+            execution(ExecutableTestResult.Status.TARGET_REACHED, true, null, true)
+        } as SourceTargetExecutionOrchestrator.Executor
+
+        when:
+        def results = new SourceTargetExecutionOrchestrator(executor)
+            .process(prepared).entries()
+
+        then:
+        invocation == 3
+        results*.status() == [
+            SourceTargetExecutionResult.Status.TECHNICAL_FAILURE,
+            SourceTargetExecutionResult.Status.TECHNICAL_FAILURE,
+            SourceTargetExecutionResult.Status.EXECUTED
+        ]
+        results*.compilationStatus() == [
+            SourceTargetExecutionResult.CompilationStatus.FAILED,
+            SourceTargetExecutionResult.CompilationStatus.UNKNOWN,
+            SourceTargetExecutionResult.CompilationStatus.SUCCEEDED
+        ]
+        results*.runStatus() == [
+            SourceTargetExecutionResult.RunStatus.NOT_ATTEMPTED,
+            SourceTargetExecutionResult.RunStatus.UNKNOWN,
+            SourceTargetExecutionResult.RunStatus.COMPLETED
+        ]
+        results[1].execution().status() == ExecutableTestResult.Status.TEST_FAILURE
+        results[1].diagnostic().contains("isolated executor failure")
+        results[2].pathVerificationStatus() ==
+            SourceTargetExecutionResult.PathVerificationStatus.PATH_NOT_VERIFIED
+        results[2].sanitizerStatus() ==
+            SourceTargetExecutionResult.SanitizerStatus.NOT_REPORTED
+    }
+
+    def "continues after one executable request creation failure"() {
+        given:
+        def prepared = orchestrator.process(batch(
+            success(supportedSlice(12)),
+            success(supportedSlice(22)),
+            success(supportedSlice(32))))
+        def executedTargets = []
+        def executor = { request ->
+            executedTargets << request.slice().target().point().location().line()
+            execution(ExecutableTestResult.Status.TARGET_REACHED, true, null, true)
+        } as SourceTargetExecutionOrchestrator.Executor
+        def requestFactory = { preparation ->
+            if (preparation.target().location().line() == 22) {
+                throw new IllegalArgumentException("invalid generated execution data")
+            }
+            def slice = preparation.artifacts().slice()
+            new ExecutableTestRequest(
+                Path.of(slice.target().point().location().file()),
+                slice,
+                preparation.artifacts().generatedTestData())
+        } as SourceTargetExecutionOrchestrator.RequestFactory
+
+        when:
+        def results = new SourceTargetExecutionOrchestrator(executor, requestFactory)
+            .process(prepared).entries()
+
+        then:
+        executedTargets == [12, 32]
+        results*.status() == [
+            SourceTargetExecutionResult.Status.EXECUTED,
+            SourceTargetExecutionResult.Status.TECHNICAL_FAILURE,
+            SourceTargetExecutionResult.Status.EXECUTED
+        ]
+        results[1].execution().status() == ExecutableTestResult.Status.TEST_FAILURE
+        results[1].diagnostic().contains("executable request creation failed")
+        results[1].diagnostic().contains("invalid generated execution data")
+        results[2].targetReachStatus() ==
+            SourceTargetExecutionResult.TargetReachStatus.REACHED
+    }
+
     def "matches the existing manual single-target generation chain"() {
         given:
         def slice = supportedSlice(12)
@@ -273,6 +458,26 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
 
     private static JoernSliceBatchResult.Success success(CpgSlice slice) {
         new JoernSliceBatchResult.Success(slice.target().point(), slice)
+    }
+
+    private static ExecutableTestResult execution(
+        ExecutableTestResult.Status status,
+        boolean markerReached = false,
+        ViolationKind violation = null,
+        boolean expectedDiagnosticMatched = false
+    ) {
+        new ExecutableTestResult(
+            status,
+            markerReached,
+            status in [ExecutableTestResult.Status.UNSUPPORTED,
+                       ExecutableTestResult.Status.COMPILE_ERROR,
+                       ExecutableTestResult.Status.TIMEOUT,
+                       ExecutableTestResult.Status.TEST_FAILURE] ? null : 0,
+            violation,
+            expectedDiagnosticMatched,
+            status.name(),
+            "",
+            "")
     }
 
     private static CpgSlice supportedSlice(int targetLine) {

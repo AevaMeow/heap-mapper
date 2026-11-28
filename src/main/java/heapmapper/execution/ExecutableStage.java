@@ -55,7 +55,10 @@ public final class ExecutableStage {
             workspace = Files.createTempDirectory("heap-mapper-executable-");
 
             ProcessResult ast = runProcess(
-                    astCommand(request, language),
+                    astCommand(
+                            request,
+                            language,
+                            contract.targetOperation() instanceof FreeTarget),
                     workspace,
                     Map.of(),
                     configuration.analysisTimeout());
@@ -72,7 +75,8 @@ public final class ExecutableStage {
             }
 
             var statement = targetLocator.locate(
-                    ast.stdout(), original, contract, request.slice().target().point().location());
+                    ast.stdout(), original, contract,
+                    request.slice().target().point().location());
             Path instrumented = workspace.resolve("instrumented" + language.extension());
             Files.write(instrumented, instrument(
                     original,
@@ -211,7 +215,10 @@ public final class ExecutableStage {
                 compilerOutput, runtimeOutput);
     }
 
-    private List<String> astCommand(ExecutableTestRequest request, Language language) {
+    private List<String> astCommand(
+            ExecutableTestRequest request,
+            Language language,
+            boolean completeAst) {
         var command = new ArrayList<String>();
         command.add(configuration.compiler());
         addLanguageFlags(command, language);
@@ -220,8 +227,10 @@ public final class ExecutableStage {
         command.add("-fsyntax-only");
         command.add("-Xclang");
         command.add("-ast-dump=json");
-        command.add("-Xclang");
-        command.add("-ast-dump-filter=" + request.slice().method().name());
+        if (!completeAst) {
+            command.add("-Xclang");
+            command.add("-ast-dump-filter=" + request.slice().method().name());
+        }
         if (request.source().getParent() != null) {
             command.add("-iquote");
             command.add(request.source().getParent().toString());

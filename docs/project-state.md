@@ -55,11 +55,24 @@ target-relative slices. `analyzeAll` сортирует и дедуплицир�
 ошибочную стадии, partial artifacts, диагностику, downstream-время и размер
 построенной кучи.
 
+`SourceTargetExecutionOrchestrator` отдельно запускает `ExecutableStage` только
+для `GENERATED` результатов, сохраняет порядок целей и изолирует compile/runtime
+ошибки одной цели от остальных. Результат раздельно фиксирует compilation, run,
+target reach, sanitizer и diagnostic-correlation observations; достижение
+маркера не объявляется доказательством всего выбранного пути. Ошибки построения
+`ExecutableTestRequest` также остаются локальными для цели и не прерывают batch.
+
 `ExecutableStage` реализован отдельно. Он проверяет строгий контракт между
 `CpgSlice` и `GeneratedTestData`, находит field-read или direct standard-`free`
 target через Clang JSON AST, временно инструментирует исходник, компилирует его
-с sanitizer и сопоставляет ASan report с выбранной исходной операцией. Batch
-generation пока не запускает executable stage автоматически.
+с sanitizer и сопоставляет ASan report с выбранной исходной операцией. Для уже
+структурно разрешённого standard `free` допускается точное Joern-представление
+результата `unresolved:ANY`; произвольные вызовы и другие разрешённые типы не
+ослаблены. Для free-target Clang строит один полный AST, связывает конкретный
+`CallExpr.referencedDecl.id` с `FunctionDecl` в том же документе и проверяет всё
+его redeclaration-семейство. Пользовательское определение с телом отклоняется;
+неразрешённая связь или неизвестный library-header provenance также дают
+`UNSUPPORTED`. Одноимённая несвязанная функция не влияет на стандартный вызов.
 
 ## Версионированные контракты
 
@@ -130,15 +143,18 @@ operations пути не применяются к initial heap заранее.
 
 ## Проверенные результаты
 
-- Полный Maven suite: 241/241, без failures, errors и skips.
+- Полный Maven suite: 250/250, без failures, errors и skips.
 - Real-Joern integration: 13/13 на Joern `v4.0.662`.
+- Focused `ExecutableStageSpec`: 26/26.
+- Focused batch/orchestrator spec: 17/17.
 - Focused resolver/structure/orchestrator/session tests: 45/45.
-- Real multi-target batch из одного CPG генерирует независимые two-object inputs
-  для target `free` и последующего UAF field read.
+- Real multi-target batch из одного CPG генерирует и исполняет независимые
+  two-object inputs для target `free` и последующего UAF field read; обе цели
+  достигаются, а UAF ASan report сопоставляется только со второй целью.
 - Execution coverage включает SAFE field read, confirmed UAF, SAFE target free и
   confirmed double-free.
 - Schema-v1 `CpgSlice`, `AddressMapper` и `GeneratedTestData` не изменялись при
-  добавлении batch generation.
+  добавлении batch generation/execution и исправлении Joern-типа `free`.
 
 Проверенная SHA-256 официального архива Joern `v4.0.662`:
 `fa86ee74ce8ceaa5780732328966afc5e7771048e68a276caac7843e694e9499`.
@@ -160,6 +176,9 @@ operations пути не применяются к initial heap заранее.
   headers; повторные same-name typedefs могут быть неоднозначны для combined CPG.
 - Original-source matching ограничен unambiguous field reads и single-line
   direct `free(symbol)`.
+- Clang declaration linkage для free-target требует полный AST в пределах
+  configured output limit и provenance абсолютного `stdlib.h`, `cstdlib` или
+  `malloc.h`; ручная декларация `free` неизвестного происхождения отклоняется.
 - Отсутствие ASan report само по себе не доказывает безопасность программы.
 - Реализация генерирует C11. Полная source-to-execution поддержка C++ пока
   отсутствует.
@@ -178,16 +197,12 @@ operations пути не применяются к initial heap заранее.
 
 ## Дальнейший план
 
-1. Добавить отдельный execution orchestrator, который запускает
-   `ExecutableStage` только для успешно сгенерированных batch results и не
-   смешивается с legacy synthetic-oracle CLI.
-2. Добавить real-Joern end-to-end execution для guarded SAFE, UAF и target-free
-   fixtures.
-3. Реализовать обязательный bounded C++ frontend: выбор языка, `new`/`delete`,
+1. Добавить явную scenario selection policy поверх discovery/operation-flow,
+   не смешивая её с batch generation и execution.
+2. Реализовать обязательный bounded C++ frontend: выбор языка, `new`/`delete`,
    корректное построение C++ objects и отдельные end-to-end tests без попытки
    поддержать полную семантику C++.
-4. Исследовать duplicate reachability marker и определить единственного
+3. Исследовать duplicate reachability marker и определить единственного
    владельца marker semantics до финальной стабилизации runtime oracle.
-5. Добавить analyzer warning/trace input и явную scenario selection policy как
-   отдельный этап.
-6. Обновить canonical benchmark reports только отдельной воспроизводимой задачей.
+4. Добавить analyzer warning/trace input как отдельный этап.
+5. Обновить canonical benchmark reports только отдельной воспроизводимой задачей.

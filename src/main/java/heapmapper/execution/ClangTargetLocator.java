@@ -10,8 +10,10 @@ import heapmapper.execution.ExecutableContractValidator.ValidatedContract;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /** Resolves the source statement from Clang's structured AST JSON. */
 final class ClangTargetLocator {
@@ -23,8 +25,11 @@ final class ClangTargetLocator {
             byte[] source,
             ValidatedContract contract,
             SourceLocation targetLocation) {
-        List<JsonNode> functions = parseRoots(astJson).stream()
+        List<JsonNode> astNodes = collectAstNodes(parseRoots(astJson));
+        List<JsonNode> functionDeclarations = astNodes.stream()
                 .filter(node -> "FunctionDecl".equals(text(node, "kind")))
+                .toList();
+        List<JsonNode> functions = functionDeclarations.stream()
                 .filter(node -> contract.method().name().equals(text(node, "name")))
                 .filter(ClangTargetLocator::hasBody)
                 .toList();
@@ -49,6 +54,9 @@ final class ClangTargetLocator {
                     "source position does not identify exactly one matching " + expected);
         }
         Candidate candidate = candidates.getFirst();
+        if (contract.targetOperation() instanceof FreeTarget) {
+            validateExternalFree(candidate.node(), functionDeclarations);
+        }
         JsonNode statement = directCompoundChild(candidate.ancestors(), candidate.node());
         if (!isExpression(statement)) {
             throw unsupported("target is not inside an unambiguous expression statement");
@@ -80,6 +88,103 @@ final class ClangTargetLocator {
                 begin,
                 beginPosition.line(),
                 pointeeType(function, contract));
+    }
+
+    private static void validateExternalFree(
+            JsonNode call,
+            List<JsonNode> functionDeclarations) {
+        JsonNode callee = unwrap(children(call).getFirst());
+        String declarationId = callee == null
+                ? ""
+                : text(callee.path("referencedDecl"), "id");
+        if (declarationId.isEmpty()) {
+            throw unsupported("target free declaration linkage is unavailable");
+        }
+
+        List<JsonNode> freeDeclarations = functionDeclarations.stream()
+                .filter(node -> "free".equals(text(node, "name")))
+                .toList();
+        if (freeDeclarations.stream().noneMatch(
+                declaration -> declarationId.equals(text(declaration, "id")))) {
+            throw unsupported("target free declaration linkage is unresolved");
+        }
+
+        List<JsonNode> declarationFamily = declarationFamily(declarationId, freeDeclarations);
+        if (declarationFamily.stream().anyMatch(ClangTargetLocator::hasBody)) {
+            throw unsupported("target free resolves to a user-defined function");
+        }
+        JsonNode referenced = declarationFamily.stream()
+                .filter(declaration -> declarationId.equals(text(declaration, "id")))
+                .findFirst()
+                .orElseThrow(() -> unsupported("target free declaration linkage is unresolved"));
+        if (!referenced.path("type").path("qualType").asText().startsWith("void (void *)")
+                || declarationFamily.stream().noneMatch(
+                        declaration -> "extern".equals(text(declaration, "storageClass")))) {
+            throw unsupported("target free declaration is not an external void deallocator");
+        }
+        if (declarationFamily.stream().noneMatch(
+                ClangTargetLocator::hasStandardLibraryProvenance)) {
+            throw unsupported("target free declaration has unknown library provenance");
+        }
+    }
+
+    private static List<JsonNode> declarationFamily(
+            String referencedId,
+            List<JsonNode> declarations) {
+        Set<String> ids = new HashSet<>();
+        ids.add(referencedId);
+        boolean changed;
+        do {
+            changed = false;
+            for (JsonNode declaration : declarations) {
+                String id = text(declaration, "id");
+                String previous = text(declaration, "previousDecl");
+                if (ids.contains(id) || (!previous.isEmpty() && ids.contains(previous))) {
+                    changed |= ids.add(id);
+                    if (!previous.isEmpty()) changed |= ids.add(previous);
+                }
+            }
+        } while (changed);
+        return declarations.stream()
+                .filter(declaration -> ids.contains(text(declaration, "id")))
+                .toList();
+    }
+
+    private static boolean hasStandardLibraryProvenance(JsonNode declaration) {
+        return containsStandardHeader(declaration.path("loc"))
+                || containsStandardHeader(declaration.path("range"));
+    }
+
+    private static boolean containsStandardHeader(JsonNode node) {
+        if (node.isObject()) {
+            String file = node.path("file").asText("").replace('\\', '/');
+            if (file.startsWith("/")
+                    && (file.endsWith("/stdlib.h")
+                            || file.endsWith("/cstdlib")
+                            || file.endsWith("/malloc.h"))) {
+                return true;
+            }
+            Iterator<JsonNode> values = node.elements();
+            while (values.hasNext()) {
+                if (containsStandardHeader(values.next())) return true;
+            }
+        } else if (node.isArray()) {
+            for (JsonNode element : node) {
+                if (containsStandardHeader(element)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<JsonNode> collectAstNodes(List<JsonNode> roots) {
+        var nodes = new ArrayList<JsonNode>();
+        for (JsonNode root : roots) collectAstNodes(root, nodes);
+        return nodes;
+    }
+
+    private static void collectAstNodes(JsonNode node, List<JsonNode> nodes) {
+        nodes.add(node);
+        for (JsonNode child : children(node)) collectAstNodes(child, nodes);
     }
 
     private List<JsonNode> parseRoots(String astJson) {
