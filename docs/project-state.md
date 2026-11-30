@@ -74,6 +74,20 @@ target через Clang JSON AST, временно инструментируе�
 неразрешённая связь или неизвестный library-header provenance также дают
 `UNSUPPORTED`. Одноимённая несвязанная функция не влияет на стандартный вызов.
 
+### CLI анализа исходника
+
+`analyze-source <file.c>` подключает source pipeline к пользовательскому CLI.
+Команда открывает одну `JoernSourceSession`, выполняет discovery, дедуплицирует
+цели с сохранением порядка каталога, экспортирует slices и запускает batch
+preparation. Опция `--execute` дополнительно включает
+`SourceTargetExecutionOrchestrator`. Путь к Joern задаётся через
+`--joern-cli <directory>` или `-Dheapmapper.joern.cli=<directory>`.
+
+В `stdout` выдаётся ровно один компактный JSON-документ с локальными статусами
+всех целей и timings; ошибки аргументов и запуска команды идут в `stderr`.
+Локальная ошибка export, preparation или execution не удаляет запись цели и не
+прерывает последующие цели. Legacy CLI с позиционным JSON-файлом сохранён.
+
 ## Версионированные контракты
 
 - `CpgSlice` schema 1: structured expressions, symbols, type identities,
@@ -143,8 +157,12 @@ operations пути не применяются к initial heap заранее.
 
 ## Проверенные результаты
 
-- Полный Maven suite: 250/250, без failures, errors и skips.
-- Real-Joern integration: 13/13 на Joern `v4.0.662`.
+- Real-Joern CLI integration на `examples/source/uaf_cell.c` проверяет режимы
+  generation-only и generation-with-execution, JSON-only `stdout`, пустой
+  `stderr` успешного запуска, порядок целей `[14, 19, 22, 24]`, отсутствие
+  дубликатов и локальную изоляцию неподдерживаемых/ошибочных целей.
+- Полный Maven suite: 260/260, без failures, errors и skips.
+- Real-Joern integration: 14/14 на Joern `v4.0.662`, включая CLI-сценарий.
 - Focused `ExecutableStageSpec`: 26/26.
 - Focused batch/orchestrator spec: 17/17.
 - Focused resolver/structure/orchestrator/session tests: 45/45.
@@ -161,8 +179,8 @@ operations пути не применяются к initial heap заранее.
 
 ## Ограничения
 
-- CLI по-прежнему принимает вручную подготовленный normalized JSON path; source
-  frontend не подключён к пользовательскому CLI.
+- `analyze-source` выбирает все поддерживаемые discovery-кандидаты; отдельной
+  политики выбора одного analyzer scenario пока нет.
 - Нет parser/model для SAST warning или analyzer trace и нет автоматической
   политики выбора scenario.
 - Path export поддерживает только bounded intraprocedural acyclic C subset,

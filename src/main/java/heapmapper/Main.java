@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -26,6 +27,10 @@ public final class Main {
     }
 
     static int run(String[] args) {
+        if (args.length > 0 && "analyze-source".equals(args[0])) {
+            return AnalyzeSourceCommand.run(Arrays.copyOfRange(args, 1, args.length));
+        }
+
         String pathArg   = null;
         String outArg    = "generated/test.c";
         String rootArg   = null;
@@ -137,6 +142,9 @@ public final class Main {
                         + "[--root <var>] [--target <fn>] "
                         + "[--target-source <file.c>] [--executable <file>] "
                         + "[--compiler <gcc|clang>] [--run]");
+        System.err.println(
+                "       heap-mapper analyze-source <file.c> "
+                        + "[--joern-cli <directory>] [--execute]");
     }
 
     private static Path defaultExecutable(Path source) {
