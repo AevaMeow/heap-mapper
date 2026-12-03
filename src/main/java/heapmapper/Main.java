@@ -143,7 +143,7 @@ public final class Main {
                         + "[--target-source <file.c>] [--executable <file>] "
                         + "[--compiler <gcc|clang>] [--run]");
         System.err.println(
-                "       heap-mapper analyze-source <file.c> "
+                "       heap-mapper analyze-source <source.c|source.cc|source.cpp|source.cxx> "
                         + "[--joern-cli <directory>] [--execute]");
     }
 

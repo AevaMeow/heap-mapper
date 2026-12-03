@@ -456,6 +456,51 @@ class JoernIntegrationSpec extends Specification {
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "opens a C++17 session and normalizes nullptr without changing schema version 1"() {
+        given:
+        def source = Path.of(
+            "src/test/resources/frontend/cpp_nullptr.cpp").toAbsolutePath()
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result
+        def target
+        def language
+        try (def session = frontend.openSession(source)) {
+            language = session.language()
+            target = session.discover().candidates().find {
+                it.target().function() == "inspect_cpp_nullptr" &&
+                    it instanceof OperationCandidate.FieldRead &&
+                    it.fieldName() == "value"
+            }.target()
+            result = session.analyze(target)
+        }
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def control = slice.nodes().find { it.kind() == CpgNode.Kind.CONTROL }
+        def structure = new CpgStructureExtractor().extract(slice)
+        def extracted = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
+        def generation = new GeneratedTestDataGenerator().generate(translated)
+
+        then:
+        language == SourceLanguage.CXX17
+        result instanceof SourceAnalysisResult.Success
+        slice.schemaVersion() == 1
+        control.expression() instanceof CpgExpression.Binary
+        ((CpgExpression.Binary) control.expression()).right() instanceof
+            CpgExpression.NullLiteral
+        structure.name() == "CppCell"
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Deref("head.value")
+        ]
+        generation instanceof TestDataGenerationResult.Success
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
     def "extracts and translates an ordered UAF path from a real Joern slice"() {
         given:
         def source = Path.of("examples/source/uaf_cell.c").toAbsolutePath()

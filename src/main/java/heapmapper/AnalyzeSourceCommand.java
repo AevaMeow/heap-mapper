@@ -5,6 +5,7 @@ import heapmapper.cpg.OperationCandidate;
 import heapmapper.cpg.TargetPoint;
 import heapmapper.frontend.JoernSessionMetrics;
 import heapmapper.frontend.JoernSourceFrontend;
+import heapmapper.frontend.SourceLanguage;
 import heapmapper.pipeline.SourceTargetBatchOrchestrator;
 import heapmapper.pipeline.SourceTargetBatchResult;
 import heapmapper.pipeline.SourceTargetExecutionOrchestrator;
@@ -39,7 +40,7 @@ final class AnalyzeSourceCommand {
         long started = System.nanoTime();
         try {
             var frontend = new JoernSourceFrontend(options.joernCli());
-            try (var session = frontend.openSession(options.source())) {
+            try (var session = frontend.openSession(options.source(), options.language())) {
                 var catalog = session.discover();
                 var kinds = new LinkedHashMap<TargetPoint, OperationCandidate.Kind>();
                 var uniqueTargets = new LinkedHashSet<TargetPoint>();
@@ -62,6 +63,7 @@ final class AnalyzeSourceCommand {
                         kinds,
                         preparation,
                         execution,
+                        session.language(),
                         session.metrics(),
                         elapsed(started));
                 System.out.println(JSON.writeValueAsString(report));
@@ -103,7 +105,7 @@ final class AnalyzeSourceCommand {
         }
 
         if (source == null) {
-            throw new IllegalArgumentException("analyze-source requires a C source file");
+            throw new IllegalArgumentException("analyze-source requires a C or C++ source file");
         }
         if (joernCli == null) {
             throw new IllegalArgumentException(
@@ -114,6 +116,7 @@ final class AnalyzeSourceCommand {
         if (!Files.isRegularFile(sourcePath)) {
             throw new IllegalArgumentException("source file does not exist: " + sourcePath);
         }
+        SourceLanguage language = SourceLanguage.detect(sourcePath);
         Path joernPath = Path.of(joernCli).toAbsolutePath().normalize();
         if (!Files.isExecutable(joernPath.resolve("joern-parse"))
                 || !Files.isExecutable(joernPath.resolve("joern"))) {
@@ -121,7 +124,7 @@ final class AnalyzeSourceCommand {
                     "Joern CLI directory must contain executable joern-parse and joern: "
                             + joernPath);
         }
-        return new Options(sourcePath, joernPath, execute);
+        return new Options(sourcePath, language, joernPath, execute);
     }
 
     private static String optionValue(String[] args, int index, String option) {
@@ -137,11 +140,13 @@ final class AnalyzeSourceCommand {
             Map<TargetPoint, OperationCandidate.Kind> kinds,
             SourceTargetBatchResult preparation,
             SourceTargetExecutionResult execution,
+            SourceLanguage language,
             JoernSessionMetrics metrics,
             long totalNanos) {
         var report = new LinkedHashMap<String, Object>();
         report.put("command", "analyze-source");
         report.put("source", options.source().toString());
+        report.put("language", language.name());
         report.put("mode", options.execute() ? "GENERATE_AND_EXECUTE" : "GENERATE_ONLY");
         report.put("discovered_candidates", discoveredCandidates);
         report.put("targets", targetReports(kinds, preparation, execution));
@@ -244,5 +249,6 @@ final class AnalyzeSourceCommand {
         return Math.max(0L, System.nanoTime() - started);
     }
 
-    private record Options(Path source, Path joernCli, boolean execute) {}
+    private record Options(
+            Path source, SourceLanguage language, Path joernCli, boolean execute) {}
 }

@@ -11,14 +11,17 @@ import spock.lang.Specification
 
 class MainSpec extends Specification {
 
-    def "analyze-source uses one Joern session in #expectedMode mode"() {
+    def "analyze-source uses one #language Joern session in #expectedMode mode"() {
         given:
         def directory = Files.createTempDirectory("heap-mapper-source-cli-")
-        def source = directory.resolve("input.c")
+        def source = directory.resolve("input.${extension}")
         def cli = directory.resolve("joern-cli")
         def parseInvocations = directory.resolve("parse-invocations.log")
         def exportInvocations = directory.resolve("export-invocations.log")
-        Files.writeString(source, "void inspect(void *root) { (void) root; }\n")
+        Files.writeString(source, language == "CXX17" ? '''
+            struct Cell { int value; Cell *next; };
+            void inspect(Cell *root) { (void)root->value; }
+        '''.stripIndent() : "void inspect(void *root) { (void) root; }\n")
         Files.createDirectory(cli)
         executable(cli.resolve("joern-parse"), """#!/bin/sh
             set -eu
@@ -66,6 +69,7 @@ class MainSpec extends Specification {
         result.stderr.isEmpty()
         report.path("command").asText() == "analyze-source"
         report.path("source").asText() == source.toAbsolutePath().normalize().toString()
+        report.path("language").asText() == language
         report.path("mode").asText() == expectedMode
         report.path("discovered_candidates").asInt() == 1
         report.path("targets").size() == 1
@@ -90,9 +94,10 @@ class MainSpec extends Specification {
         }
 
         where:
-        execute | expectedMode
-        false   | "GENERATE_ONLY"
-        true    | "GENERATE_AND_EXECUTE"
+        execute | expectedMode           | extension | language
+        false   | "GENERATE_ONLY"        | "c"       | "C"
+        true    | "GENERATE_AND_EXECUTE" | "c"       | "C"
+        true    | "GENERATE_AND_EXECUTE" | "cpp"     | "CXX17"
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null &&
@@ -149,6 +154,111 @@ class MainSpec extends Specification {
         executedReport.path("targets").collect {
             it.path("execution").path("status").asText()
         } == ["UNSUPPORTED", "SKIPPED", "EXECUTED", "EXECUTED"]
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null &&
+        Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "analyze-source executes an eligible C++17 target with real Joern"() {
+        given:
+        def source = Path.of(
+            "src/test/resources/frontend/cpp_nullptr.cpp").toAbsolutePath().normalize()
+        def joern = Path.of(System.getProperty("heapmapper.joern.cli"))
+
+        when:
+        def result = captureRun([
+            "analyze-source", source.toString(), "--joern-cli", joern.toString(), "--execute"
+        ])
+        def report = new ObjectMapper().readTree(result.stdout)
+
+        then:
+        result.exitCode == 0
+        result.stdout.readLines().size() == 1
+        result.stderr.isEmpty()
+        report.path("language").asText() == "CXX17"
+        report.path("mode").asText() == "GENERATE_AND_EXECUTE"
+        report.path("discovered_candidates").asInt() == 1
+        report.path("targets").size() == 1
+        report.path("targets")[0].path("preparation").path("status").asText() ==
+            "GENERATED"
+        report.path("targets")[0].path("execution").path("status").asText() ==
+            "EXECUTED"
+        report.path("targets")[0].path("execution").path("compilation").asText() ==
+            "SUCCEEDED"
+        report.path("targets")[0].path("execution").path("run").asText() ==
+            "COMPLETED"
+        report.path("targets")[0].path("execution").path("target_reach").asText() ==
+            "REACHED"
+        report.path("targets")[0].path("execution").path("sanitizer").asText() ==
+            "NOT_REPORTED"
+    }
+
+    @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "analyze-source reports an ineligible C++ target as unsupported"() {
+        given:
+        def directory = Files.createTempDirectory("heap-mapper-ineligible-cxx-cli-")
+        def source = directory.resolve("input.cpp")
+        def cli = directory.resolve("joern-cli")
+        def exportInvocations = directory.resolve("export-invocations.log")
+        Files.writeString(source, '''
+            struct Cell {
+                int value;
+                Cell *next;
+                Cell() : value(0), next(nullptr) {}
+            };
+            void inspect(Cell *root) { (void)root->value; }
+        '''.stripIndent())
+        Files.createDirectory(cli)
+        executable(cli.resolve("joern-parse"), '''#!/bin/sh
+            set -eu
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then shift; output="$1"; fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        executable(cli.resolve("joern"), """#!/bin/sh
+            set -eu
+            output=""
+            script=""
+            for argument in "\$@"; do
+              case "\$argument" in
+                *.sc) script="\$argument" ;;
+                outputFile=*) output="\${argument#outputFile=}" ;;
+              esac
+            done
+            printf '%s\n' "\$script" >> '${exportInvocations}'
+            case "\$script" in
+              *discover-operation-candidates.sc)
+                printf '{"schema_version":1,"candidates":[{"kind":"FIELD_READ","function":"inspect","location":{"file":"${source}","line":6,"column":35},"code":"root->value","base_symbol":"root","field_name":"value"}]}\n' > "\$output" ;;
+              *) exit 92 ;;
+            esac
+        """.stripIndent())
+
+        when:
+        def result = captureRun([
+            "analyze-source", source.toString(), "--joern-cli", cli.toString(), "--execute"
+        ])
+        def report = new ObjectMapper().readTree(result.stdout)
+
+        then:
+        result.exitCode == 0
+        result.stderr.isEmpty()
+        report.path("language").asText() == "CXX17"
+        report.path("targets").size() == 1
+        report.path("targets")[0].path("preparation").path("status").asText() ==
+            "UNSUPPORTED"
+        report.path("targets")[0].path("preparation").path("reason_code").asText() ==
+            "USER_CONSTRUCTOR_UNSUPPORTED"
+        report.path("targets")[0].path("execution").path("status").asText() == "SKIPPED"
+        Files.readAllLines(exportInvocations).size() == 1
+
+        cleanup:
+        if (directory != null) {
+            Files.walk(directory)
+                .sorted(Comparator.reverseOrder())
+                .forEach(Files::deleteIfExists)
+        }
     }
 
     def "builds and runs an executable test with the target function"() {
@@ -229,7 +339,7 @@ class MainSpec extends Specification {
 
         where:
         description             | arguments                                                   | message
-        "missing source"        | ["analyze-source"]                                          | "requires a C source file"
+        "missing source"        | ["analyze-source"]                                          | "requires a C or C++ source file"
         "unknown option"        | ["analyze-source", "input.c", "--unknown"]                 | "unknown analyze-source option"
         "missing option value"  | ["analyze-source", "input.c", "--joern-cli"]               | "missing value for --joern-cli"
         "multiple source files" | ["analyze-source", "input.c", "another.c", "--joern-cli"] | "accepts exactly one source file"
@@ -239,10 +349,12 @@ class MainSpec extends Specification {
         given:
         def directory = Files.createTempDirectory("heap-mapper-source-errors-")
         def source = directory.resolve("input.c")
+        def unsupportedSource = directory.resolve("input.txt")
         def missingSource = directory.resolve("missing.c")
         def cli = directory.resolve("joern-cli")
         def missingCli = directory.resolve("missing-joern-cli")
         Files.writeString(source, "void inspect(void *root) { (void) root; }\n")
+        Files.writeString(unsupportedSource, "not source code\n")
         Files.createDirectory(cli)
         executable(cli.resolve("joern-parse"), "#!/bin/sh\nexit 0\n")
         executable(cli.resolve("joern"), "#!/bin/sh\nexit 0\n")
@@ -254,6 +366,9 @@ class MainSpec extends Specification {
         def unavailableJoern = captureRun([
             "analyze-source", source.toString(), "--joern-cli", missingCli.toString()
         ])
+        def unsupportedExtension = captureRun([
+            "analyze-source", unsupportedSource.toString(), "--joern-cli", cli.toString()
+        ])
 
         then:
         unavailableSource.exitCode == 2
@@ -263,6 +378,9 @@ class MainSpec extends Specification {
         unavailableJoern.stdout.isEmpty()
         unavailableJoern.stderr.contains(
             "Joern CLI directory must contain executable joern-parse and joern: ${missingCli}")
+        unsupportedExtension.exitCode == 2
+        unsupportedExtension.stdout.isEmpty()
+        unsupportedExtension.stderr.contains("unsupported source extension '.txt'")
 
         cleanup:
         if (directory != null) {

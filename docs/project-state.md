@@ -29,10 +29,10 @@ DSL пути поддерживает `constraint`, `assign`, `malloc`, `free` �
 состояния lifetime `allocated`/`freed`. Результаты mapper: `SAFE` и
 `VIOLATION`; несовместимые ограничения образуют infeasible path.
 
-### Анализ исходного C-кода
+### Анализ исходного C/C++-кода
 
 ```text
-C source
+C/C++ source
 -> Joern / CPG
 -> schema-v1 CpgSlice
 -> CpgStructureExtractor
@@ -74,9 +74,17 @@ target через Clang JSON AST, временно инструментируе�
 неразрешённая связь или неизвестный library-header provenance также дают
 `UNSUPPORTED`. Одноимённая несвязанная функция не влияет на стандартный вызов.
 
+Для eligibility-approved C++17 target stage создаёт все входные объекты через
+`new T{}` до заполнения полей, затем устанавливает scalar values, raw-pointer
+links, `nullptr` и циклические связи. После обычного возврата target каждый
+harness-owned объект удаляется ровно один раз. C11-ветка остаётся на
+`malloc`/`NULL`. C++ target `free` явно отклоняется, чтобы не смешивать
+`new`/`delete` с C allocation lifetime.
+
 ### CLI анализа исходника
 
-`analyze-source <file.c>` подключает source pipeline к пользовательскому CLI.
+`analyze-source <source.c|source.cc|source.cpp|source.cxx>` подключает source
+pipeline к пользовательскому CLI.
 Команда открывает одну `JoernSourceSession`, выполняет discovery, дедуплицирует
 цели с сохранением порядка каталога, экспортирует slices и запускает batch
 preparation. Опция `--execute` дополнительно включает
@@ -87,6 +95,25 @@ preparation. Опция `--execute` дополнительно включает
 всех целей и timings; ошибки аргументов и запуска команды идут в `stderr`.
 Локальная ошибка export, preparation или execution не удаляет запись цели и не
 прерывает последующие цели. Legacy CLI с позиционным JSON-файлом сохранён.
+
+### C++17 eligibility
+
+Перед экспортом target slice C++ translation unit один раз проверяется Clang
+JSON AST validator и кэшируется на время session. Допускается глобальная
+неперегруженная `void target(T *)`, где `T` — complete aggregate, trivial,
+trivially destructible, standard-layout `struct` с публичными non-static `int`
+и raw self-pointer fields. Target и complete root record должны быть прямыми
+source-local declarations; `extern "C"` wrapper и определение root только в
+header в MVP не поддерживаются. `nullptr` нормализуется в существующий
+schema-v1 `NullLiteral`; версия и структура контракта не меняются.
+
+Classes, inheritance, user constructors/destructors, methods, non-public,
+static и bit fields, default initializers, references, smart pointers,
+namespaces, templates, overloads, variadics, `new`, `delete`, C `free` и target
+object construction дают target-local `UNSUPPORTED` с устойчивым reason code.
+Это semantic rejection, а не technical frontend failure; другие batch targets
+продолжают обрабатываться независимо. Аварийный exit Clang классифицируется как
+technical failure, а не как неподдерживаемая C++-конструкция.
 
 ## Версионированные контракты
 
@@ -161,9 +188,14 @@ operations пути не применяются к initial heap заранее.
   generation-only и generation-with-execution, JSON-only `stdout`, пустой
   `stderr` успешного запуска, порядок целей `[14, 19, 22, 24]`, отсутствие
   дубликатов и локальную изоляцию неподдерживаемых/ошибочных целей.
-- Полный Maven suite: 260/260, без failures, errors и skips.
-- Real-Joern integration: 14/14 на Joern `v4.0.662`, включая CLI-сценарий.
-- Focused `ExecutableStageSpec`: 26/26.
+- C++17 CLI integration на `cpp_nullptr.cpp` проходит discovery, schema-v1
+  export, eligibility, generation, C++17 compilation, target reach и normal
+  completion без ASan report. Generation-only pipeline проверен отдельно.
+- Неподдерживаемый C++ target с user constructor возвращает
+  `USER_CONSTRUCTOR_UNSUPPORTED`; execution имеет статус `SKIPPED`.
+- Полный Maven suite с Joern `v4.0.662`: 314/314, failures 0, errors 0, skips 0.
+- Real-Joern `JoernIntegrationSpec`: 14/14; CLI `MainSpec`: 15/15.
+- Focused `ExecutableStageSpec`: 31/31.
 - Focused batch/orchestrator spec: 17/17.
 - Focused resolver/structure/orchestrator/session tests: 45/45.
 - Real multi-target batch из одного CPG генерирует и исполняет независимые
@@ -183,7 +215,7 @@ operations пути не применяются к initial heap заранее.
   политики выбора одного analyzer scenario пока нет.
 - Нет parser/model для SAST warning или analyzer trace и нет автоматической
   политики выбора scenario.
-- Path export поддерживает только bounded intraprocedural acyclic C subset,
+- Path export поддерживает только bounded intraprocedural acyclic C/C++17 subset,
   one-level fields и ограниченный набор expressions/lifetime calls.
 - Generated heap ограничен одним entry root и одним recursive structure type.
 - `malloc` создаёт non-input objects, которые обычный harness не материализует.
@@ -198,8 +230,11 @@ operations пути не применяются к initial heap заранее.
   configured output limit и provenance абсолютного `stdlib.h`, `cstdlib` или
   `malloc.h`; ручная декларация `free` неизвестного происхождения отклоняется.
 - Отсутствие ASan report само по себе не доказывает безопасность программы.
-- Реализация генерирует C11. Полная source-to-execution поддержка C++ пока
-  отсутствует.
+- Legacy normalized-JSON harness остаётся C11. C++17 source execution ограничен
+  eligibility-approved aggregate/raw-pointer subset и не моделирует general C++
+  lifetime, constructors/destructors, containers или ownership abstractions.
+- C++ execution tests покрывают `nullptr` в pointer fields, но отдельного
+  target-correlated ASan regression для null root пока нет.
 
 ## Архитектурные решения
 
@@ -217,10 +252,7 @@ operations пути не применяются к initial heap заранее.
 
 1. Добавить явную scenario selection policy поверх discovery/operation-flow,
    не смешивая её с batch generation и execution.
-2. Реализовать обязательный bounded C++ frontend: выбор языка, `new`/`delete`,
-   корректное построение C++ objects и отдельные end-to-end tests без попытки
-   поддержать полную семантику C++.
-3. Исследовать duplicate reachability marker и определить единственного
+2. Исследовать duplicate reachability marker и определить единственного
    владельца marker semantics до финальной стабилизации runtime oracle.
-4. Добавить analyzer warning/trace input как отдельный этап.
-5. Обновить canonical benchmark reports только отдельной воспроизводимой задачей.
+3. Добавить analyzer warning/trace input как отдельный этап.
+4. Обновить canonical benchmark reports только отдельной воспроизводимой задачей.

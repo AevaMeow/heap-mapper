@@ -116,7 +116,7 @@ class ExecutableStageSpec extends Specification {
         result.diagnostic() == "target free resolves to a user-defined function"
     }
 
-    def "uses the declaration linked from the target free call"() {
+    def "rejects a C++ free target before new-delete materialization"() {
         given:
         def source = fixture("free_with_unrelated_user_free.cpp")
 
@@ -126,8 +126,9 @@ class ExecutableStageSpec extends Specification {
                 "unresolved:ANY"))
 
         then:
-        result.status() == ExecutableTestResult.Status.TARGET_REACHED
-        result.expectedDiagnosticMatched()
+        result.status() == ExecutableTestResult.Status.UNSUPPORTED
+        result.diagnostic() ==
+            "C++ target free is unsupported with new/delete object materialization"
     }
 
     def "rejects free when the linked declaration has unknown provenance"() {
@@ -184,6 +185,54 @@ class ExecutableStageSpec extends Specification {
         expect:
         stage().execute(request(source, 11, 23, safeData(source, 11, 23))).status() ==
             ExecutableTestResult.Status.TARGET_REACHED
+    }
+
+    @Unroll
+    def "materializes C++ graph with #label"() {
+        given:
+        def source = fixture("cpp_graph.cpp")
+        def data = graphData(source, 20, 11, objects)
+
+        when:
+        def result = stage().execute(request(source, 20, 11, data))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.markerReached()
+        result.exitCode() == 0
+        result.expectedDiagnosticMatched()
+        !result.runtimeOutput().toLowerCase().contains("addresssanitizer")
+
+        where:
+        label                 | objects
+        "one null-linked node" | [graphObject("object_1", 7, nullPointer())]
+        "a linked pair"        | [
+            graphObject("object_1", 7, objectReference("object_2")),
+            graphObject("object_2", 19, nullPointer())
+        ]
+        "a two-node cycle"     | [
+            graphObject("object_1", 7, objectReference("object_2")),
+            graphObject("object_2", 19, objectReference("object_1"))
+        ]
+    }
+
+    def "deletes each C++ harness object exactly once after normal target return"() {
+        given:
+        def source = fixture("cpp_cleanup.cpp")
+        def objects = [
+            graphObject("object_1", 7, objectReference("object_2")),
+            graphObject("object_2", 19, nullPointer())
+        ]
+
+        when:
+        def result = stage().execute(
+            request(source, 27, 11, graphData(source, 27, 11, objects)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.expectedDiagnosticMatched()
+        !result.runtimeOutput().toLowerCase().contains("addresssanitizer")
     }
 
     def "reports that a guarded target was not reached"() {
@@ -559,6 +608,34 @@ class ExecutableStageSpec extends Specification {
         )
     }
 
+    private static GeneratedTestData graphData(
+        Path source,
+        int line,
+        int column,
+        List<GeneratedTestData.HeapObject> objects
+    ) {
+        def witnesses = new LinkedHashMap<String, Long>()
+        objects.eachWithIndex { object, index ->
+            witnesses[object.id()] = 4096L * (index + 1)
+        }
+        new GeneratedTestData(
+            "head",
+            "inspect",
+            objectReference("object_1"),
+            CELL,
+            objects,
+            new GeneratedTestData.GenerationMetadata(
+                ResultStatus.SAFE,
+                null,
+                null,
+                witnesses,
+                [provenance(0, OperationPhase.TARGET_OPERATION,
+                    new SourceLocation(source.toString(), line, column),
+                    "node:target", "target field read")]
+            )
+        )
+    }
+
     private static GeneratedTestData data(
         Path source,
         int line,
@@ -594,7 +671,15 @@ class ExecutableStageSpec extends Specification {
     }
 
     private static GeneratedTestData.ObjectReference reference() {
-        new GeneratedTestData.ObjectReference("object_1", BACKEND_WITNESS)
+        objectReference("object_1")
+    }
+
+    private static GeneratedTestData.ObjectReference objectReference(String id) {
+        new GeneratedTestData.ObjectReference(id, BACKEND_WITNESS)
+    }
+
+    private static GeneratedTestData.NullPointer nullPointer() {
+        new GeneratedTestData.NullPointer(UNCONSTRAINED_DEFAULT)
     }
 
     private static GeneratedTestData.HeapObject object() {
@@ -609,6 +694,19 @@ class ExecutableStageSpec extends Specification {
             id,
             "Cell",
             [value: new GeneratedTestData.ScalarValue(7, UNCONSTRAINED_DEFAULT)],
+            [next: next]
+        )
+    }
+
+    private static GeneratedTestData.HeapObject graphObject(
+        String id,
+        int value,
+        GeneratedTestData.PointerValue next
+    ) {
+        new GeneratedTestData.HeapObject(
+            id,
+            "Cell",
+            [value: new GeneratedTestData.ScalarValue(value, BACKEND_WITNESS)],
             [next: next]
         )
     }

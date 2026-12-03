@@ -7,6 +7,6 @@ struct Cell {
 };
 
 void inspect(Cell *head) {
-    std::string label = "value";
+    (void)head;
     std::printf("%d", head->value);
 }

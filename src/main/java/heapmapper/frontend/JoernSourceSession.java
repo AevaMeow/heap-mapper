@@ -50,8 +50,11 @@ public final class JoernSourceSession implements AutoCloseable {
     private final Path discoveryExporter;
     private final Path operationFlowExporter;
     private final List<Path> sources;
+    private final SourceLanguage language;
+    private final Cxx17EligibilityValidator cxx17EligibilityValidator;
     private final Map<Path, Path> cpgSources;
     private final Map<Path, String> sourceDigests;
+    private final Map<Path, EligibilityLoad> cxx17Eligibility = new HashMap<>();
     private final Duration cpgBuildTime;
     private final List<JoernSessionMetrics.ExportTiming> exportTimings = new ArrayList<>();
 
@@ -61,10 +64,13 @@ public final class JoernSourceSession implements AutoCloseable {
 
     static JoernSourceSession open(
             List<Path> requestedSources,
+            SourceLanguage language,
             Path joernParse,
             Path joern,
-            Duration timeout) throws IOException {
+            Duration timeout,
+            Cxx17EligibilityValidator cxx17EligibilityValidator) throws IOException {
         List<Path> sources = normalizeSources(requestedSources);
+        SourceLanguage sessionLanguage = Objects.requireNonNull(language, "source language");
         Path workspace = Files.createTempDirectory("heap-mapper-joern-session-");
         try {
             Path sliceExporter = workspace.resolve("export-cpg-slice.sc");
@@ -102,6 +108,8 @@ public final class JoernSourceSession implements AutoCloseable {
                     discoveryExporter,
                     operationFlowExporter,
                     sources,
+                    sessionLanguage,
+                    cxx17EligibilityValidator,
                     input.cpgSources(),
                     digests,
                     buildTime);
@@ -125,6 +133,8 @@ public final class JoernSourceSession implements AutoCloseable {
             Path discoveryExporter,
             Path operationFlowExporter,
             List<Path> sources,
+            SourceLanguage language,
+            Cxx17EligibilityValidator cxx17EligibilityValidator,
             Map<Path, Path> cpgSources,
             Map<Path, String> sourceDigests,
             Duration cpgBuildTime) {
@@ -137,6 +147,9 @@ public final class JoernSourceSession implements AutoCloseable {
         this.discoveryExporter = discoveryExporter;
         this.operationFlowExporter = operationFlowExporter;
         this.sources = sources;
+        this.language = language;
+        this.cxx17EligibilityValidator = Objects.requireNonNull(
+                cxx17EligibilityValidator, "C++17 eligibility validator");
         this.cpgSources = cpgSources;
         this.sourceDigests = sourceDigests;
         this.cpgBuildTime = cpgBuildTime;
@@ -144,6 +157,10 @@ public final class JoernSourceSession implements AutoCloseable {
 
     public List<Path> sources() {
         return sources;
+    }
+
+    public SourceLanguage language() {
+        return language;
     }
 
     public synchronized OperationCandidateCatalog discover() throws IOException {
@@ -228,6 +245,16 @@ public final class JoernSourceSession implements AutoCloseable {
                         source.toString(),
                         target.location().line(),
                         target.location().column()));
+        if (language == SourceLanguage.CXX17) {
+            ensureCurrent();
+            Cxx17EligibilityValidator.Result eligibility =
+                    cxx17Eligibility(source).target(canonicalTarget.function());
+            ensureCurrent();
+            if (eligibility instanceof Cxx17EligibilityValidator.Unsupported unsupported) {
+                return new SourceAnalysisResult.Unsupported(
+                        unsupported.reasonCode(), unsupported.diagnostic());
+            }
+        }
         return export(source, ExportKind.TARGET_SLICE, "slice", output -> {
             runExporter(
                     "joern export",
@@ -399,6 +426,23 @@ public final class JoernSourceSession implements AutoCloseable {
         } catch (RuntimeException error) {
             return false;
         }
+    }
+
+    private Cxx17EligibilityValidator.TranslationUnit cxx17Eligibility(Path source)
+            throws IOException {
+        EligibilityLoad load = cxx17Eligibility.get(source);
+        if (load == null) {
+            try {
+                load = new EligibilityLoad(cxx17EligibilityValidator.validate(source), null);
+            } catch (IOException error) {
+                load = new EligibilityLoad(null, error);
+            }
+            cxx17Eligibility.put(source, load);
+        }
+        if (load.failure() != null) {
+            throw new IOException(load.failure().getMessage(), load.failure());
+        }
+        return load.translationUnit();
     }
 
     private static List<Path> normalizeSources(List<Path> requestedSources) throws IOException {
@@ -573,4 +617,8 @@ public final class JoernSourceSession implements AutoCloseable {
     }
 
     private record InputLayout(Path root, Map<Path, Path> cpgSources) {}
+
+    private record EligibilityLoad(
+            Cxx17EligibilityValidator.TranslationUnit translationUnit,
+            IOException failure) {}
 }

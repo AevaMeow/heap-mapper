@@ -1,14 +1,15 @@
 # heap-mapper
 
 `heap-mapper` — прототип генератора тестовых данных для проверки путей
-выполнения функций на языке C, которые работают с динамическими структурами
-данных.
+выполнения функций на языках C и C++, которые работают с динамическими
+структурами данных.
 
 Прототип принимает описание пути в формате JSON либо ограниченно анализирует
-исходный C-файл через Joern. Он строит модель памяти, подбирает значения
-указателей и полей, а затем генерирует тестовые данные или C harness.
+исходный C/C++-файл через Joern. Он строит модель памяти, подбирает значения
+указателей и полей, а затем генерирует тестовые данные или harness.
 
-Прототип реализован на Java 21. Генерируемые тесты представлены на языке C.
+Прототип реализован на Java 21. Legacy JSON-режим генерирует C11; source pipeline
+дополнительно умеет исполнять ограниченное подмножество C++17.
 
 ## Назначение
 
@@ -39,8 +40,9 @@
 - Apache Maven;
 - GCC или Clang.
 
-Для команды `analyze-source` дополнительно требуется Joern `v4.0.662`, а для
-режима `--execute` также нужен Clang с AddressSanitizer.
+Для команды `analyze-source` дополнительно требуется Joern `v4.0.662`. Clang
+нужен для C++17 eligibility даже без `--execute`; режим исполнения также требует
+Clang с AddressSanitizer.
 
 Сборка проекта:
 
@@ -87,7 +89,7 @@ java -jar target/heap-mapper-1.0.0-all.jar \
 Этот режим сохранён без изменений: первый позиционный аргумент остаётся
 JSON-файлом нормализованного пути.
 
-### Анализ исходного C-файла
+### Анализ исходного C/C++-файла
 
 Команда `analyze-source` строит один CPG, получает каталог поддерживаемых целей
 и независимо подготавливает результат для каждой уникальной цели:
@@ -123,6 +125,45 @@ java -Dheapmapper.joern.cli=/home/aevameow/tools/joern-v4.0.662/joern-cli \
 Наличие цели в отчёте или её достижение не обозначает подтверждённый дефект;
 наблюдения sanitizer и их корреляция записываются отдельно.
 
+### Ограниченный C++17 MVP
+
+`analyze-source` принимает `.cc`, `.cpp` и `.cxx` как C++17 translation units.
+Для генерации без исполнения:
+
+```bash
+java -jar target/heap-mapper-1.0.0-all.jar \
+  analyze-source src/test/resources/frontend/cpp_nullptr.cpp \
+  --joern-cli /home/aevameow/tools/joern-v4.0.662/joern-cli
+```
+
+Для генерации, компиляции и исполнения того же поддерживаемого исходника:
+
+```bash
+java -jar target/heap-mapper-1.0.0-all.jar \
+  analyze-source src/test/resources/frontend/cpp_nullptr.cpp \
+  --joern-cli /home/aevameow/tools/joern-v4.0.662/joern-cli \
+  --execute
+```
+
+C++17 MVP допускает одну глобальную неперегруженную целевую функцию вида
+`void target(T *)`, где `T` — complete aggregate, trivial, trivially destructible
+и standard-layout `struct`. Поля должны быть публичными non-static `int` либо
+raw self-pointer; требуется хотя бы одно self-pointer поле. Target и полное
+определение root `struct` должны быть прямыми source-local объявлениями, а не
+находиться в `extern "C"` wrapper или только в подключённом header. Harness
+сначала value-initializes все объекты через `new T{}`, затем заполняет
+scalar/pointer поля и связи, включая `nullptr` и циклы. После обычного возврата
+target каждый harness-owned объект удаляется ровно один раз через `delete`.
+
+Eligibility gate отклоняет классы, inheritance, пользовательские special
+members, методы, non-public/static/bit fields, default member initializers,
+references, smart pointers, namespaces, templates, overloads, variadics,
+неподдерживаемые поля, а также `new`, `delete`, C `free` и object construction
+внутри target. Такие цели получают `preparation.status=UNSUPPORTED` с
+`reason_code`; это не `TECHNICAL_FAILURE`, и execution для них пропускается.
+C++ target `free` также не материализуется через `new`/`delete` harness.
+Аварийный exit процесса Clang классифицируется отдельно как технический сбой.
+
 ## Схема работы
 
 Работа с прототипом состоит из следующих этапов:
@@ -137,7 +178,7 @@ java -Dheapmapper.joern.cli=/home/aevameow/tools/joern-v4.0.662/joern-cli \
 
 Ручной JSON остаётся основным входом для произвольного нормализованного пути.
 `analyze-source` автоматически проводит поддерживаемое ограниченное подмножество
-C через существующий source pipeline.
+C и C++17 через существующий source pipeline.
 
 ## Формат входных данных
 
@@ -259,11 +300,13 @@ java -cp target/heap-mapper-1.0.0-all.jar \
 ## Ограничения
 
 - автоматический source pipeline ограничен поддерживаемым intraprocedural
-  acyclic C subset и не заменяет полный анализ C/C++;
+  acyclic C/C++17 subset и не заменяет полный анализ C/C++;
 - произвольная трасса статического анализатора по-прежнему переносится в JSON
   вручную;
 - не поддерживаются арифметика указателей, приведения типов и `union`;
 - отсутствует межпроцедурный анализ;
 - один входной документ описывает одну самоссылочную структуру;
-- целевая функция должна находиться в отдельном C-файле, а её сигнатура должна
-  соответствовать описанию в JSON.
+- legacy JSON-режим ожидает отдельный C target, а его сигнатура должна
+  соответствовать описанию в JSON;
+- C++17 source execution ограничен eligibility-контрактом выше и не реализует
+  общую семантику C++ lifetime, constructors/destructors или containers.

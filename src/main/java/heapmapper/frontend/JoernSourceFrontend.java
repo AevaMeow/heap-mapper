@@ -18,6 +18,7 @@ public final class JoernSourceFrontend
     private final Path joernParse;
     private final Path joern;
     private final Duration timeout;
+    private final Cxx17EligibilityValidator cxx17EligibilityValidator;
 
     public JoernSourceFrontend(Path joernCliDirectory) {
         this(
@@ -28,20 +29,41 @@ public final class JoernSourceFrontend
     }
 
     public JoernSourceFrontend(Path joernParse, Path joern, Duration timeout) {
+        this(joernParse, joern, timeout, new ClangCxx17EligibilityValidator());
+    }
+
+    public JoernSourceFrontend(
+            Path joernParse,
+            Path joern,
+            Duration timeout,
+            Cxx17EligibilityValidator cxx17EligibilityValidator) {
         this.joernParse = normalize(joernParse, "joern-parse executable");
         this.joern = normalize(joern, "joern executable");
         this.timeout = Objects.requireNonNull(timeout, "Joern process timeout");
+        this.cxx17EligibilityValidator = Objects.requireNonNull(
+                cxx17EligibilityValidator, "C++17 eligibility validator");
         if (timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("Joern process timeout must be positive");
         }
     }
 
     public JoernSourceSession openSession(Path source) throws IOException {
-        return openSession(List.of(source));
+        Path requestedSource = Objects.requireNonNull(source, "Joern session source");
+        return openSession(requestedSource, SourceLanguage.detect(requestedSource));
+    }
+
+    public JoernSourceSession openSession(Path source, SourceLanguage language) throws IOException {
+        Path requestedSource = Objects.requireNonNull(source, "Joern session source");
+        SourceLanguage.require(requestedSource, language);
+        return JoernSourceSession.open(
+                List.of(requestedSource), language, joernParse, joern, timeout,
+                cxx17EligibilityValidator);
     }
 
     public JoernSourceSession openSession(List<Path> sources) throws IOException {
-        return JoernSourceSession.open(sources, joernParse, joern, timeout);
+        SourceLanguage language = SourceLanguage.detect(sources);
+        return JoernSourceSession.open(
+                sources, language, joernParse, joern, timeout, cxx17EligibilityValidator);
     }
 
     @Override

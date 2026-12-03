@@ -26,6 +26,9 @@ def isFunctionPointer(typeName: String): Boolean =
 def isNullIdentifier(identifier: Identifier): Boolean =
   identifier.name == "NULL" && identifier.code == "<unknown> NULL"
 
+def isNullLiteral(literal: Literal): Boolean =
+  literal.typeFullName == "std.nullptr_t"
+
 def declaredFunctionPointers(declaration: TypeDecl): List[Local] =
   declaration.ast.isLocal.l.filter { local =>
     local.astParent.isTypeDecl && local.astParent.id == declaration.id
@@ -155,6 +158,8 @@ def expression(
   case identifier: Identifier =>
     val declaration = declarationFor(identifier, parameters, locals)
     Obj("kind" -> Str("SYMBOL"), "symbol_id" -> Str(symbolId(declaration)))
+  case literal: Literal if isNullLiteral(literal) =>
+    Obj("kind" -> Str("NULL"))
   case literal: Literal =>
     val number = literal.code.trim.toIntOption.getOrElse(
       fail(s"unsupported literal '${literal.code}'")

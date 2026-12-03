@@ -48,6 +48,11 @@ public final class ExecutableStage {
         try {
             var contract = contractValidator.validate(request);
             Language language = Language.forSource(request.source());
+            if (language == Language.CPP
+                    && contract.targetOperation() instanceof FreeTarget) {
+                throw new UnsupportedExecutionException(
+                        "C++ target free is unsupported with new/delete object materialization");
+            }
             byte[] original = Files.readAllBytes(request.source());
             String markerSuffix = UUID.randomUUID().toString().replace("-", "");
             String markerToken = MARKER + ":" + markerSuffix;
@@ -91,7 +96,8 @@ public final class ExecutableStage {
                             instrumented,
                             statement.pointeeType(),
                             markerFunction,
-                            markerToken),
+                            markerToken,
+                            language),
                     StandardCharsets.UTF_8);
             Path executable = workspace.resolve("test-program");
 
@@ -299,22 +305,31 @@ public final class ExecutableStage {
             Path instrumented,
             String type,
             String markerFunction,
-            String markerToken) {
+            String markerToken,
+            Language language) {
         String includePath = instrumented.toString()
                 .replace("\\", "\\\\")
                 .replace("\"", "\\\"");
         var code = new StringBuilder();
-        code.append("#include <stdio.h>\n#include <stdlib.h>\n")
+        code.append("#include <stdio.h>\n");
+        if (language == Language.C) code.append("#include <stdlib.h>\n");
+        code
                 .append("#include \"").append(includePath).append("\"\n\n")
                 .append("void ").append(markerFunction).append("(void) {\n")
                 .append("    fputs(\"").append(markerToken).append("\\n\", stderr);\n")
                 .append("    fflush(stderr);\n}\n\nint main(void) {\n");
 
         for (GeneratedTestData.HeapObject object : data.objects()) {
-            code.append("    ").append(type).append(" *").append(object.id())
-                    .append(" = (").append(type).append(" *)malloc(sizeof(")
-                    .append(type).append("));\n")
-                    .append("    if (").append(object.id()).append(" == NULL) return 2;\n");
+            if (language == Language.CPP) {
+                code.append("    ").append(type).append(" *").append(object.id())
+                        .append(" = new ").append(type).append("{};\n");
+            } else {
+                code.append("    ").append(type).append(" *").append(object.id())
+                        .append(" = (").append(type).append(" *)malloc(sizeof(")
+                        .append(type).append("));\n")
+                        .append("    if (").append(object.id())
+                        .append(" == NULL) return 2;\n");
+            }
         }
         for (GeneratedTestData.HeapObject object : data.objects()) {
             for (Map.Entry<String, GeneratedTestData.ScalarValue> field
@@ -327,19 +342,25 @@ public final class ExecutableStage {
                     : object.pointerFields().entrySet()) {
                 code.append("    ").append(object.id()).append("->")
                         .append(field.getKey()).append(" = ")
-                        .append(pointerExpression(field.getValue())).append(";\n");
+                        .append(pointerExpression(field.getValue(), language)).append(";\n");
             }
         }
         code.append("    ").append(data.targetFunction()).append('(')
-                .append(pointerExpression(data.root())).append(");\n")
-                .append("    return 0;\n}\n");
+                .append(pointerExpression(data.root(), language)).append(");\n");
+        if (language == Language.CPP) {
+            for (GeneratedTestData.HeapObject object : data.objects()) {
+                code.append("    delete ").append(object.id()).append(";\n");
+            }
+        }
+        code.append("    return 0;\n}\n");
         return code.toString();
     }
 
-    private static String pointerExpression(GeneratedTestData.PointerValue pointer) {
+    private static String pointerExpression(
+            GeneratedTestData.PointerValue pointer, Language language) {
         return pointer instanceof GeneratedTestData.ObjectReference reference
                 ? reference.objectId()
-                : "NULL";
+                : language == Language.CPP ? "nullptr" : "NULL";
     }
 
     private ProcessResult runProcess(

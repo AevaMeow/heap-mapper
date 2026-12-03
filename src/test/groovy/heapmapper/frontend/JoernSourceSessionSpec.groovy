@@ -2,11 +2,14 @@ package heapmapper.frontend
 
 import heapmapper.cpg.SourceLocation
 import heapmapper.cpg.TargetPoint
+import heapmapper.pipeline.SourceTargetBatchOrchestrator
+import heapmapper.pipeline.SourceTargetBatchResult
 import spock.lang.Specification
 
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.util.concurrent.atomic.AtomicInteger
 
 class JoernSourceSessionSpec extends Specification {
 
@@ -46,12 +49,14 @@ class JoernSourceSessionSpec extends Specification {
         def metrics = session.metrics()
 
         then:
+        session.language() == SourceLanguage.C
         catalog1 == catalog2
         flow1 == flow2
         first instanceof SourceAnalysisResult.Success
         second instanceof SourceAnalysisResult.Success
         repeated == first
         Files.readAllLines(parseInvocations).count { it == "--output" } == 1
+        Files.readAllLines(parseInvocations).takeRight(2) == ["--language", "c"]
         Files.readAllLines(exportCpgs).size() == 7
         Files.readAllLines(exportCpgs).every { it == cpg.toString() }
         metrics.cpgBuildTime().toNanos() >= 0
@@ -109,6 +114,7 @@ class JoernSourceSessionSpec extends Specification {
         def second = session.analyze(secondSource, target(secondSource, "second", 20))
 
         then:
+        session.language() == SourceLanguage.C
         session.sources() == [firstSource, secondSource]
         first instanceof SourceAnalysisResult.Success
         second instanceof SourceAnalysisResult.Success
@@ -117,6 +123,119 @@ class JoernSourceSessionSpec extends Specification {
         def mappings = Files.readAllLines(sourceArguments)
         mappings.any { it.contains("sourceFile=${firstSource}") && it.contains("first.c") }
         mappings.any { it.contains("sourceFile=${secondSource}") && it.contains("second.c") }
+
+        cleanup:
+        session?.close()
+    }
+
+    def "rejects an unsupported extension before running Joern"() {
+        given:
+        def invalid = source("invalid.txt", "not source code\n")
+        def parseInvocations = temporaryDirectory.resolve("invalid-parse.txt")
+        def frontend = frontend(
+            temporaryDirectory,
+            parseInvocations,
+            temporaryDirectory.resolve("invalid-cpgs.txt"))
+
+        when:
+        frontend.openSession(invalid)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains("unsupported source extension '.txt'")
+        !Files.exists(parseInvocations)
+    }
+
+    def "rejects a mixed source session before running Joern"() {
+        given:
+        def cSource = source("first.c", "void first(void) {}\n")
+        def cppSource = source("second.cpp", "void second() {}\n")
+        def parseInvocations = temporaryDirectory.resolve("mixed-parse.txt")
+        def frontend = frontend(
+            temporaryDirectory,
+            parseInvocations,
+            temporaryDirectory.resolve("mixed-cpgs.txt"))
+
+        when:
+        frontend.openSession([cSource, cppSource])
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains("mixed source languages are unsupported in one Joern session")
+        error.message.contains("is CXX17")
+        !Files.exists(parseInvocations)
+    }
+
+    def "does not invoke C++ eligibility validation for a C session"() {
+        given:
+        def source = source("c-regression.c", "void inspect(void *root) {}\n")
+        def fixtures = fixtures(source, "inspect", [10])
+        def calls = new AtomicInteger()
+        Cxx17EligibilityValidator validator = { Path ignored ->
+            calls.incrementAndGet()
+            throw new AssertionError("C source must bypass C++ eligibility validation")
+        }
+        def frontend = frontend(
+            fixtures,
+            temporaryDirectory.resolve("c-regression-parse.txt"),
+            temporaryDirectory.resolve("c-regression-cpgs.txt"),
+            null,
+            validator)
+        JoernSourceSession session = frontend.openSession(source)
+
+        when:
+        def result = session.analyze(target(source, "inspect", 10))
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        calls.get() == 0
+
+        cleanup:
+        session?.close()
+    }
+
+    def "runs C++ eligibility once and reuses an unsupported result for every target"() {
+        given:
+        def source = source("ineligible.cpp", '''
+            struct Cell { int value; Cell *next; Cell() : value(0), next(nullptr) {} };
+            void inspect(Cell *root) { (void)root; }
+        '''.stripIndent())
+        def fixtures = fixtures(source, "inspect", [10, 20])
+        def parseInvocations = temporaryDirectory.resolve("ineligible-parse.txt")
+        def exportCpgs = temporaryDirectory.resolve("ineligible-cpgs.txt")
+        def calls = new AtomicInteger()
+        Cxx17EligibilityValidator validator = new Cxx17EligibilityValidator() {
+            @Override
+            Cxx17EligibilityValidator.TranslationUnit validate(Path validatedSource) {
+                assert validatedSource == source
+                calls.incrementAndGet()
+                return { String function ->
+                    assert function == "inspect"
+                    new Cxx17EligibilityValidator.Unsupported(
+                        Cxx17EligibilityValidator.Reason.USER_CONSTRUCTOR_UNSUPPORTED,
+                        "root struct Cell has a user-declared constructor")
+                }
+            }
+        }
+        def frontend = frontend(
+            fixtures, parseInvocations, exportCpgs, null, validator)
+        JoernSourceSession session = frontend.openSession(source)
+
+        when:
+        def batch = session.analyzeAll([
+            target(source, "inspect", 10),
+            target(source, "inspect", 20)
+        ])
+        def prepared = new SourceTargetBatchOrchestrator().process(batch)
+
+        then:
+        calls.get() == 1
+        batch.entries()*.class.unique() == [JoernSliceBatchResult.Failure]
+        batch.entries()*.kind().unique() == [JoernSliceBatchResult.FailureKind.UNSUPPORTED]
+        batch.entries()*.reasonCode().unique() == ["USER_CONSTRUCTOR_UNSUPPORTED"]
+        prepared.entries()*.status().unique() == [SourceTargetBatchResult.Status.UNSUPPORTED]
+        !Files.exists(exportCpgs)
+        session.metrics().exports().isEmpty()
 
         cleanup:
         session?.close()
@@ -235,7 +354,8 @@ class JoernSourceSessionSpec extends Specification {
         Path fixtures,
         Path parseInvocations,
         Path exportCpgs,
-        Path sourceArguments = null
+        Path sourceArguments = null,
+        Cxx17EligibilityValidator eligibilityValidator = null
     ) {
         def joernParse = executable("joern-parse-${parseInvocations.fileName}", """#!/bin/sh
             set -eu
@@ -277,7 +397,10 @@ class JoernSourceSessionSpec extends Specification {
               *) exit 91 ;;
             esac
         """.stripIndent())
-        new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+        eligibilityValidator == null
+            ? new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+            : new JoernSourceFrontend(
+                joernParse, joern, Duration.ofSeconds(5), eligibilityValidator)
     }
 
     private Path executable(String name, String contents) {
