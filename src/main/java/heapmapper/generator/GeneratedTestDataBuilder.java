@@ -7,6 +7,7 @@ import heapmapper.model.FieldKey;
 import heapmapper.model.FieldModel;
 import heapmapper.model.MappingResult;
 import heapmapper.model.PathOperation;
+import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
 
 import java.util.ArrayDeque;
@@ -202,6 +203,9 @@ public final class GeneratedTestDataBuilder {
                                 "initial-state operation cannot be a dereference", path, index);
                     }
                     preflight.markFieldBaseKnown(normalize(expression));
+                }
+                case PathOperation.Declare(var variable, var initial) -> {
+                    if (initial instanceof PointerValue.NullPtr) preflight.markKnown(variable);
                 }
             }
         }

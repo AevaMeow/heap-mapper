@@ -804,6 +804,10 @@ public final class BenchmarkRunner {
                             .append(sink)
                             .append(";\n");
                 }
+                case PathOperation.Declare(var variable, var initial) -> {
+                    return OracleSource.unsupported(
+                            "pointer declarations are not replayed by the synthetic oracle");
+                }
             }
         }
 

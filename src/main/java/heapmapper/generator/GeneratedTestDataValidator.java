@@ -5,6 +5,7 @@ import heapmapper.extractor.OperationPhase;
 import heapmapper.model.FieldModel;
 import heapmapper.model.MappingResult;
 import heapmapper.model.PathOperation;
+import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
 import heapmapper.model.ViolationKind;
 
@@ -161,6 +162,13 @@ public final class GeneratedTestDataValidator {
                     case PathOperation.Malloc ignored -> throw unsupported(
                             Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
                             "validator cannot replay runtime allocation", path, index);
+                    case PathOperation.Declare(var variable, var initial) -> {
+                        if (initial instanceof PointerValue.NullPtr) {
+                            variables.put(variable, new GeneratedTestData.NullPointer(BACKEND_WITNESS));
+                        } else {
+                            variables.remove(variable);
+                        }
+                    }
                 }
             } catch (ReplayViolation violation) {
                 observed = violation;
@@ -271,15 +279,8 @@ public final class GeneratedTestDataValidator {
             int index) {
         return switch (term) {
             case NullTerm ignored -> new GeneratedTestData.NullPointer(BACKEND_WITNESS);
-            case VarTerm(var name) -> {
-                GeneratedTestData.PointerValue value = variables.get(name);
-                if (value == null) {
-                    throw invalid(Reason.MISSING_POINTER_RELATION,
-                            "runtime variable has no concrete pointer value: " + name,
-                            path, index);
-                }
-                yield value;
-            }
+            case VarTerm(var name) -> variableValue(
+                    name, "runtime variable", variables, path, index);
             case FieldTerm(var base, var field) -> {
                 data.structure().requirePointerField(field);
                 GeneratedTestData.HeapObject object = requireLiveObject(
@@ -318,12 +319,8 @@ public final class GeneratedTestDataValidator {
             Map<String, GeneratedTestData.HeapObject> objects,
             ExtractedPath path,
             int index) {
-        GeneratedTestData.PointerValue pointer = variables.get(variable);
-        if (pointer == null) {
-            throw invalid(Reason.MISSING_POINTER_RELATION,
-                    "runtime variable has no concrete pointer value: " + variable,
-                    path, index);
-        }
+        GeneratedTestData.PointerValue pointer = variableValue(
+                variable, "runtime variable", variables, path, index);
         if (pointer instanceof GeneratedTestData.NullPointer) {
             throw new ReplayViolation(ViolationKind.NULL_DEREFERENCE, index,
                     "dereference of NULL pointer " + variable);
@@ -347,11 +344,8 @@ public final class GeneratedTestDataValidator {
             Set<String> freed,
             ExtractedPath path,
             int index) {
-        GeneratedTestData.PointerValue pointer = variables.get(variable);
-        if (pointer == null) {
-            throw invalid(Reason.MISSING_POINTER_RELATION,
-                    "free argument has no concrete pointer value: " + variable, path, index);
-        }
+        GeneratedTestData.PointerValue pointer = variableValue(
+                variable, "free argument", variables, path, index);
         if (pointer instanceof GeneratedTestData.NullPointer) return;
         String objectId = ((GeneratedTestData.ObjectReference) pointer).objectId();
         if (!freed.add(objectId)) {
@@ -375,6 +369,20 @@ public final class GeneratedTestDataValidator {
         }
         data.structure().requireField(field.field);
         requireLiveObject(field.base, variables, freed, objects, path, index);
+    }
+
+    private static GeneratedTestData.PointerValue variableValue(
+            String name,
+            String role,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            ExtractedPath path,
+            int index) {
+        GeneratedTestData.PointerValue value = variables.get(name);
+        if (value == null) {
+            throw invalid(Reason.MISSING_POINTER_RELATION,
+                    role + " has no concrete pointer value: " + name, path, index);
+        }
+        return value;
     }
 
     private static void validateEnvironment(

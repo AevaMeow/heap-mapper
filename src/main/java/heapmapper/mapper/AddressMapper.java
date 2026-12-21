@@ -24,6 +24,7 @@ public final class AddressMapper {
     private final Map<Integer, MemoryObject> objects = new LinkedHashMap<>();
     private final List<String> constraints = new ArrayList<>();
 
+    private final Set<String> declaredVariables = new LinkedHashSet<>();
     private final List<String[]> aliases = new ArrayList<>();
     private final Set<Set<String>> inequalities = new HashSet<>();
 
@@ -50,15 +51,6 @@ public final class AddressMapper {
         this.structure = Objects.requireNonNull(structure, "structure");
     }
 
-    public AddressMapper declareUninitialized(String variable) {
-        Objects.requireNonNull(variable, "variable");
-        if ("NULL".equals(variable) || !NAME_RE.matcher(variable).matches()) {
-            throw new IllegalArgumentException("invalid pointer variable name: " + variable);
-        }
-        env.put(variable, new PointerValue.UninitializedPtr());
-        return this;
-    }
-
     public MappingResult processPath(List<PathOperation> operations) {
         for (int index = 0; index < operations.size(); index++) {
             try {
@@ -80,13 +72,34 @@ public final class AddressMapper {
         switch (op) {
             case PathOperation.Constraint(var expr) -> applyConstraint(expr);
             case PathOperation.Assign(var lhs, var rhs) -> assign(lhs, rhs);
-            case PathOperation.Malloc(var v) -> {
-                int addr = newAddress(false);
-                setVariable(v, new PointerValue.KnownPtr(addr));
-            }
+            case PathOperation.Malloc(var v) -> defineVariable(
+                    v, new PointerValue.KnownPtr(newAddress(false)));
             case PathOperation.Free(var v) -> free(v);
             case PathOperation.Deref(var expr) -> dereference(expr);
+            case PathOperation.Declare(var v, var initial) -> declare(v, initial);
         }
+    }
+
+    private void declare(String variable, PointerValue initial) {
+        if (declaredVariables.contains(variable)) {
+            throw new IllegalArgumentException("pointer variable is declared twice: " + variable);
+        }
+        if (env.containsKey(variable) || isRelatedBeforeDeclaration(variable)) {
+            throw new IllegalArgumentException(
+                    "pointer variable is used before its declaration: " + variable);
+        }
+        declaredVariables.add(variable);
+        env.put(variable, initial);
+    }
+
+    private boolean isRelatedBeforeDeclaration(String variable) {
+        for (String[] pair : aliases) {
+            if (pair[0].equals(variable) || pair[1].equals(variable)) return true;
+        }
+        for (Set<String> pair : inequalities) {
+            if (pair.contains(variable)) return true;
+        }
+        return false;
     }
 
     private void applyConstraint(String expr) {
@@ -123,7 +136,7 @@ public final class AddressMapper {
                     value = new PointerValue.KnownPtr(newAddress(true));
                     writePointer(rhs, value);
                 }
-                setVariable(name, value);
+                defineVariable(name, value);
             }
             case Term.FieldTerm(var base, var field) -> writePointerField(
                     base, field, requireInitialized(readPointer(rhs, false), rhsExpr));
@@ -343,12 +356,33 @@ public final class AddressMapper {
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         Set<String>   group  = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
-        known.removeIf(v -> v instanceof PointerValue.UninitializedPtr);
         if (!known.isEmpty() && known.stream().anyMatch(v -> !v.equals(resolved))) {
             throw InfeasiblePathException.pointerEqualityConflict();
         }
         setAliasGroupValue(group, resolved);
         checkInequalities();
+    }
+
+    private void defineVariable(String variable, PointerValue value) {
+        detach(variable);
+        env.put(variable, value);
+    }
+
+    private void detach(String variable) {
+        List<String> remaining = new ArrayList<>(new TreeSet<>(aliasGroup(variable)));
+        remaining.remove(variable);
+        aliases.removeIf(pair -> pair[0].equals(variable) || pair[1].equals(variable));
+        inequalities.removeIf(pair -> pair.contains(variable));
+        for (int i = 0; i < remaining.size(); i++) {
+            for (int j = i + 1; j < remaining.size(); j++) {
+                String first = remaining.get(i);
+                String second = remaining.get(j);
+                boolean present = aliases.stream().anyMatch(pair ->
+                        (pair[0].equals(first) && pair[1].equals(second))
+                                || (pair[0].equals(second) && pair[1].equals(first)));
+                if (!present) aliases.add(new String[]{first, second});
+            }
+        }
     }
 
     private void setAliasGroupValue(Set<String> group, PointerValue value) {
@@ -359,15 +393,23 @@ public final class AddressMapper {
         Set<String>   group = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
         if (known.size() > 1) throw InfeasiblePathException.pointerEqualityConflict();
-        return known.isEmpty() ? new PointerValue.UnknownPtr() : known.iterator().next();
+        if (!known.isEmpty()) return known.iterator().next();
+        PointerValue own = env.get(variable);
+        return own == null ? new PointerValue.UnknownPtr() : own;
     }
 
     private Set<PointerValue> knownValuesFor(Set<String> group) {
         Set<PointerValue> known = new HashSet<>();
         for (String name : group) {
-            if (env.containsKey(name)) known.add(env.get(name));
+            PointerValue value = env.get(name);
+            if (value != null && !isUndetermined(value)) known.add(value);
         }
         return known;
+    }
+
+    private static boolean isUndetermined(PointerValue value) {
+        return value instanceof PointerValue.UninitializedPtr
+                || value instanceof PointerValue.UnknownPtr;
     }
 
     private int ensureVariableNonNull(String variable) {

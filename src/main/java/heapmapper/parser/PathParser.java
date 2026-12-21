@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import heapmapper.model.FieldModel;
 import heapmapper.model.PathDocument;
 import heapmapper.model.PathOperation;
+import heapmapper.model.PointerValue;
 import heapmapper.model.StructureModel;
 
 import java.io.IOException;
@@ -91,8 +92,21 @@ public final class PathParser {
             case "malloc"     -> new PathOperation.Malloc(requiredString(item, "var"));
             case "free"       -> new PathOperation.Free(requiredString(item, "var"));
             case "deref"      -> new PathOperation.Deref(requiredString(item, "expr"));
+            case "declare"    -> new PathOperation.Declare(
+                    requiredString(item, "var"), declarationState(requiredString(item, "state")));
             default -> throw new IllegalArgumentException(
                     "unsupported path operation '" + opNode.asText() + "'");
+        };
+    }
+
+    private static PointerValue declarationState(String state) {
+        return switch (state) {
+            case "uninitialized" -> new PointerValue.UninitializedPtr();
+            case "null"          -> new PointerValue.NullPtr();
+            case "unknown"       -> new PointerValue.UnknownPtr();
+            default -> throw new IllegalArgumentException(
+                    "unsupported pointer declaration state '" + state
+                            + "'; expected 'uninitialized', 'null' or 'unknown'");
         };
     }
 

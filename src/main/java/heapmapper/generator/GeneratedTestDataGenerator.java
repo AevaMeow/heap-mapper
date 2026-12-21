@@ -3,6 +3,7 @@ package heapmapper.generator;
 import heapmapper.extractor.ExtractedPath;
 import heapmapper.mapper.AddressMapper;
 import heapmapper.model.InfeasiblePathException;
+import heapmapper.model.LegacyRepresentationException;
 import heapmapper.model.MappingResult;
 
 import java.util.Objects;
@@ -50,6 +51,10 @@ public final class GeneratedTestDataGenerator {
             return new TestDataGenerationResult.Success(data, mapping);
         } catch (GeneratedTestDataException failure) {
             return toFailure(failure);
+        } catch (LegacyRepresentationException unsupported) {
+            return new TestDataGenerationResult.Failure(
+                    FailureReason.UNSUPPORTED_POINTER_STATE,
+                    unsupported.getMessage(), null, null);
         }
     }
 

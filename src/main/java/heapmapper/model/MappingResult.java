@@ -61,6 +61,7 @@ public final class MappingResult {
     }
 
     public Map<Integer, MemoryObject> objects()         { return objects; }
+    public Map<Integer, MemoryObject> inputStructure()  { return computeInputStructure(); }
     public Map<String, PointerValue> variables()        { return variables; }
     public MemoryObject object(int address)             { return objects.get(address); }
     public Map<Integer, Map<String, Integer>> memory()  { return legacyMemory(); }
@@ -103,8 +104,11 @@ public final class MappingResult {
         var result = new LinkedHashMap<Integer, Map<String, Integer>>();
         objects.forEach((address, object) -> {
             var fields = new LinkedHashMap<String, Integer>();
-            object.pointerFields().forEach((field, value) -> fields.put(
-                    field, legacyAddress(value, "object field " + address + "." + field)));
+            object.pointerFields().forEach((field, value) -> {
+                if (!(value instanceof PointerValue.UnknownPtr)) {
+                    fields.put(field, legacyAddress(value, "object field " + address + "." + field));
+                }
+            });
             result.put(address, Collections.unmodifiableMap(fields));
         });
         return Collections.unmodifiableMap(result);
@@ -112,9 +116,28 @@ public final class MappingResult {
 
     private Map<String, Integer> legacyEnv() {
         var result = new LinkedHashMap<String, Integer>();
-        new TreeMap<>(variables).forEach((name, value) ->
-                result.put(name, legacyAddress(value, "variable " + name)));
+        new TreeMap<>(variables).forEach((name, value) -> {
+            if (!(value instanceof PointerValue.UnknownPtr)) {
+                result.put(name, legacyAddress(value, "variable " + name));
+            }
+        });
         return Collections.unmodifiableMap(result);
+    }
+
+    private Map<Integer, MemoryObject> computeInputStructure() {
+        var result = new LinkedHashMap<Integer, MemoryObject>();
+        objects.forEach((address, object) -> {
+            if (object.input()) result.put(address, entryState(object));
+        });
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static MemoryObject entryState(MemoryObject object) {
+        return object.lifetime() == LifetimeState.LIVE
+                ? object
+                : new MemoryObject(object.address(), object.origin(),
+                        object.allocationFamily(), LifetimeState.LIVE, null, true,
+                        object.pointerFields(), object.scalarFields());
     }
 
     private Map<FieldKey, Integer> legacyValues() {
@@ -143,9 +166,10 @@ public final class MappingResult {
         return switch (value) {
             case PointerValue.NullPtr() -> null;
             case PointerValue.KnownPtr(var address) -> address;
-            case PointerValue.UnknownPtr() -> null;
             case PointerValue.UninitializedPtr() -> throw new LegacyRepresentationException(
                     "legacy representation cannot express the uninitialized pointer at " + location);
+            case PointerValue.UnknownPtr() -> throw new IllegalStateException(
+                    "unknown pointer values are omitted before the legacy projection");
         };
     }
 

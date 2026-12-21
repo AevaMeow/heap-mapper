@@ -921,6 +921,8 @@ public final class CpgToPathTranslator {
             case PathOperation.Deref ignored -> element.kind() == CpgPathElement.Kind.TARGET
                     ? "selected CPG target " + element.nodeId()
                     : "runtime CPG field read " + element.nodeId();
+            case PathOperation.Declare ignored ->
+                    "runtime CPG declaration " + element.nodeId();
         };
     }
 

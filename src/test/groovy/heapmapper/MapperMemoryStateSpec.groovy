@@ -6,6 +6,7 @@ import heapmapper.model.InfeasiblePathException
 import heapmapper.model.LegacyRepresentationException
 import heapmapper.model.LifetimeEndReason
 import heapmapper.model.LifetimeState
+import heapmapper.model.MemoryObject
 import heapmapper.model.MemoryOrigin
 import heapmapper.model.PathOperation
 import heapmapper.model.PointerValue
@@ -113,9 +114,9 @@ class MapperMemoryStateSpec extends Specification {
         result.nodeStates()[1] == "freed"
 
         where:
-        description   | operations                                      | kind                      | index
-        "use after free" | [con("p != NULL"), fre("p"), der("p.key")]  | ViolationKind.USE_AFTER_FREE | 2
-        "double free" | [con("p != NULL"), fre("p"), fre("p")]         | ViolationKind.DOUBLE_FREE    | 2
+        description      | operations                                     | kind                        | index
+        "use after free"  | [con("p != NULL"), fre("p"), der("p.key")]    | ViolationKind.USE_AFTER_FREE | 2
+        "double free"     | [con("p != NULL"), fre("p"), fre("p")]        | ViolationKind.DOUBLE_FREE    | 2
     }
 
     def "legacy views are derived from the typed objects"() {
@@ -140,7 +141,7 @@ class MapperMemoryStateSpec extends Specification {
         def result = new AddressMapper().processPath([con("p != NULL"), asgn("x", "p.next")])
 
         when:
-        result.objects().put(3, heapmapper.model.MemoryObject.heap(3, AllocationFamily.MALLOC, true))
+        result.objects().put(3, MemoryObject.heap(3, AllocationFamily.MALLOC, true))
 
         then:
         thrown(UnsupportedOperationException)
@@ -153,9 +154,70 @@ class MapperMemoryStateSpec extends Specification {
         result.object(1).lifetime() == LifetimeState.LIVE
     }
 
+    def "the input structure keeps the entry state of input objects"() {
+        when:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), asgn("x", "p.next"), con("x.key == 5"), mal("m"), fre("x")])
+
+        then:
+        result.inputStructure().keySet() == [1, 2] as Set
+        result.inputStructure().get(1).lifetime() == LifetimeState.LIVE
+        result.inputStructure().get(1).endReason() == null
+        result.inputStructure().get(1).pointerFields() == [next: KNOWN_2]
+        result.inputStructure().get(2).lifetime() == LifetimeState.LIVE
+        result.inputStructure().get(2).endReason() == null
+        result.inputStructure().get(2).pointerFields().isEmpty()
+        result.inputStructure().get(2).scalarFields() == [key: 5]
+        result.object(2).lifetime() == LifetimeState.EXPIRED
+        !result.inputStructure().containsKey(3)
+
+        when:
+        result.inputStructure().put(9, MemoryObject.heap(9, AllocationFamily.MALLOC, true))
+
+        then:
+        thrown(UnsupportedOperationException)
+    }
+
+    def "results already returned do not change when the mapper continues"() {
+        given:
+        def mapper = new AddressMapper()
+
+        when:
+        def first = mapper.processPath([con("p != NULL"), asgn("x", "p.next")])
+        def second = mapper.processPath([fre("p")])
+        def third = mapper.processPath([con("y != NULL"), con("y != x")])
+
+        then:
+        first.object(1).lifetime() == LifetimeState.LIVE
+        first.object(1).endReason() == null
+        first.objects().keySet() == [1, 2] as Set
+        first.inputStructure().keySet() == [1, 2] as Set
+        first.variables() == [p: KNOWN_1, x: KNOWN_2]
+
+        and:
+        second.object(1).lifetime() == LifetimeState.EXPIRED
+        second.object(1).endReason() == LifetimeEndReason.DEALLOCATED
+        second.object(2).lifetime() == LifetimeState.LIVE
+        second.inputStructure().get(1).lifetime() == LifetimeState.LIVE
+        second.inputStructure().get(1).pointerFields() == [next: KNOWN_2]
+        second.inputStructure().keySet() == [1, 2] as Set
+        second.nodeStates() == [1: "freed", 2: "allocated"]
+
+        and:
+        third.objects().keySet() == [1, 2, 3] as Set
+        third.object(3).input()
+        third.inputStructure().keySet() == [1, 2, 3] as Set
+
+        and:
+        first.object(1).lifetime() == LifetimeState.LIVE
+        first.objects().keySet() == [1, 2] as Set
+        first.nodeStates() == [1: "allocated", 2: "allocated"]
+    }
+
     def "an uninitialized pointer is distinct from NULL and from an unknown pointer"() {
         when:
-        def result = new AddressMapper().declareUninitialized("q").processPath([con("p != NULL")])
+        def result = new AddressMapper().processPath(
+                [uninitialized("q"), con("p != NULL")])
 
         then:
         result.status() == ResultStatus.SAFE
@@ -166,7 +228,8 @@ class MapperMemoryStateSpec extends Specification {
         result.objects().keySet() == [1] as Set
 
         and:
-        def nullResult = new AddressMapper().declareUninitialized("q").processPath([con("r == NULL")])
+        def nullResult = new AddressMapper().processPath(
+                [uninitialized("q"), con("r == NULL")])
         nullResult.variables()["r"] == new PointerValue.NullPtr()
         nullResult.variables()["q"] instanceof PointerValue.UninitializedPtr
         nullResult.objects().isEmpty()
@@ -174,7 +237,7 @@ class MapperMemoryStateSpec extends Specification {
 
     def "using an uninitialized pointer as #description is a violation"() {
         when:
-        def result = new AddressMapper().declareUninitialized("q").processPath(operations)
+        def result = new AddressMapper().processPath([uninitialized("q")] + operations)
 
         then:
         result.status() == ResultStatus.VIOLATION
@@ -186,20 +249,20 @@ class MapperMemoryStateSpec extends Specification {
         result.objects().values().every { it.lifetime() == LifetimeState.LIVE }
 
         where:
-        description                       | operations                                           | index | objects
-        "a dereferenced pointer"          | [der("q.key")]                                       | 0     | 0
-        "a free argument"                 | [fre("q")]                                           | 0     | 0
-        "an operand of a NULL comparison" | [con("q != NULL")]                                   | 0     | 0
-        "an operand of a comparison"      | [con("p != NULL"), con("q == p")]                    | 1     | 1
-        "an assignment source"            | [con("p != NULL"), asgn("x", "q")]                   | 1     | 1
-        "a value stored into a field"     | [con("p != NULL"), asgn("p.next", "q")]               | 1     | 1
-        "a base of a numeric constraint"  | [con("q.key == 5")]                                  | 0     | 0
+        description                       | operations                               | index | objects
+        "a dereferenced pointer"          | [der("q.key")]                           | 1     | 0
+        "a free argument"                 | [fre("q")]                               | 1     | 0
+        "an operand of a NULL comparison" | [con("q != NULL")]                       | 1     | 0
+        "an operand of a comparison"      | [con("p != NULL"), con("q == p")]        | 2     | 1
+        "an assignment source"            | [con("p != NULL"), asgn("x", "q")]       | 2     | 1
+        "a value stored into a field"     | [con("p != NULL"), asgn("p.next", "q")]  | 2     | 1
+        "a base of a numeric constraint"  | [con("q.key == 5")]                      | 1     | 0
     }
 
     def "an uninitialized pointer is never turned into an object"() {
         when:
-        def result = new AddressMapper().declareUninitialized("q")
-                .processPath([con("p != NULL"), fre("q")])
+        def result = new AddressMapper().processPath(
+                [uninitialized("q"), con("p != NULL"), fre("q")])
 
         then:
         result.status() == ResultStatus.VIOLATION
@@ -211,8 +274,8 @@ class MapperMemoryStateSpec extends Specification {
 
     def "an assignment initializes an uninitialized pointer"() {
         when:
-        def result = new AddressMapper().declareUninitialized("q")
-                .processPath([con("p != NULL"), asgn("q", "p"), der("q.key")])
+        def result = new AddressMapper().processPath(
+                [uninitialized("q"), con("p != NULL"), asgn("q", "p"), der("q.key")])
 
         then:
         result.status() == ResultStatus.SAFE
@@ -224,10 +287,10 @@ class MapperMemoryStateSpec extends Specification {
 
     def "an initialized former uninitialized pointer follows the ordinary rules"() {
         when:
-        def aliased = new AddressMapper().declareUninitialized("q")
-                .processPath([con("p != NULL"), asgn("q", "p"), con("q == p"), der("q.key")])
-        new AddressMapper().declareUninitialized("q")
-                .processPath([con("p != NULL"), asgn("q", "p"), con("q != p")])
+        def aliased = new AddressMapper().processPath(
+                [uninitialized("q"), con("p != NULL"), asgn("q", "p"), con("q == p"), der("q.key")])
+        new AddressMapper().processPath(
+                [uninitialized("q"), con("p != NULL"), asgn("q", "p"), con("q != p")])
 
         then:
         aliased.status() == ResultStatus.SAFE
@@ -237,7 +300,7 @@ class MapperMemoryStateSpec extends Specification {
 
     def "legacy views refuse a result that still holds an uninitialized pointer"() {
         given:
-        def result = new AddressMapper().declareUninitialized("q").processPath([con("p != NULL")])
+        def result = new AddressMapper().processPath([uninitialized("q"), con("p != NULL")])
 
         when:
         result.env()
@@ -253,17 +316,9 @@ class MapperMemoryStateSpec extends Specification {
         thrown(LegacyRepresentationException)
     }
 
-    def "an uninitialized pointer needs a valid variable name"() {
-        when:
-        new AddressMapper().declareUninitialized(name)
-
-        then:
-        thrown(IllegalArgumentException)
-
-        where:
-        name << ["NULL", "p.next", "", "1q"]
+    private static PathOperation uninitialized(String variable) {
+        new PathOperation.Declare(variable, new PointerValue.UninitializedPtr())
     }
-
     private static PathOperation con(String expr) { new PathOperation.Constraint(expr) }
     private static PathOperation asgn(String lhs, String rhs) { new PathOperation.Assign(lhs, rhs) }
     private static PathOperation fre(String variable) { new PathOperation.Free(variable) }

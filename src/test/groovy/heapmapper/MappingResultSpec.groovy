@@ -1,5 +1,6 @@
 package heapmapper
 
+import heapmapper.mapper.AddressMapper
 import heapmapper.model.AllocationFamily
 import heapmapper.model.FieldKey
 import heapmapper.model.LegacyRepresentationException
@@ -8,6 +9,7 @@ import heapmapper.model.LifetimeState
 import heapmapper.model.MappingResult
 import heapmapper.model.MemoryObject
 import heapmapper.model.MemoryOrigin
+import heapmapper.model.PathOperation
 import heapmapper.model.PointerValue
 import heapmapper.model.ResultStatus
 import heapmapper.model.StructureModel
@@ -139,17 +141,69 @@ class MappingResultSpec extends Specification {
         thrown(UnsupportedOperationException)
     }
 
-    def "an unknown pointer is NULL only in the legacy view"() {
+    def "an unknown pointer is an absent entry in the legacy view and stays unknown in the typed one"() {
         given:
         def object = MemoryObject.heap(1, MALLOC, true)
                 .withPointerField("next", new PointerValue.UnknownPtr())
-        def result = typed([1: object], [p: new PointerValue.UnknownPtr()])
+                .withPointerField("prev", new PointerValue.NullPtr())
+        def result = typed([1: object], [
+                p: new PointerValue.UnknownPtr(),
+                n: new PointerValue.NullPtr()])
 
         expect:
-        result.env() == [p: null]
-        result.memory() == [1: [next: null]]
+        result.env() == [n: null]
+        !result.env().containsKey("p")
+        result.memory() == [1: [prev: null]]
+        !result.memory().get(1).containsKey("next")
+        result.pointerLinks() == [1: [prev: null]]
+        result.inputAddresses() == [1] as Set
         result.variables()["p"] instanceof PointerValue.UnknownPtr
         result.object(1).pointerFields()["next"] instanceof PointerValue.UnknownPtr
+    }
+
+    def "the legacy view of a mapper result is unchanged by declarations of unknown pointers"() {
+        given:
+        def legacy = new AddressMapper().processPath([con("p != NULL"), con("q == NULL")])
+        def declared = new AddressMapper().processPath([
+                new PathOperation.Declare("u", new PointerValue.UnknownPtr()),
+                con("p != NULL"), con("q == NULL")])
+
+        expect:
+        legacy.env() == declared.env()
+        declared.env() == [p: 1, q: null]
+        declared.variables()["u"] instanceof PointerValue.UnknownPtr
+        !declared.variables().containsKey("nevermentioned")
+        legacy.objects().keySet() == declared.objects().keySet()
+    }
+
+    def "the input structure is the live entry state of the input objects"() {
+        given:
+        def expired = MemoryObject.heap(1, MALLOC, true)
+                .withPointerField("next", new PointerValue.KnownPtr(2))
+                .withScalarField("key", 5)
+                .expire(LifetimeEndReason.DEALLOCATED)
+        def result = typed([
+                1: expired,
+                2: MemoryObject.heap(2, MALLOC, true),
+                3: MemoryObject.heap(3, MALLOC, false)], [:])
+
+        expect:
+        result.inputStructure().keySet() == [1, 2] as Set
+        result.inputStructure().get(1).lifetime() == LifetimeState.LIVE
+        result.inputStructure().get(1).endReason() == null
+        result.inputStructure().get(1).address() == 1
+        result.inputStructure().get(1).input()
+        result.inputStructure().get(1).pointerFields() == [next: new PointerValue.KnownPtr(2)]
+        result.inputStructure().get(1).scalarFields() == [key: 5]
+        result.inputStructure().get(2).is(result.object(2))
+        result.object(1).lifetime() == LifetimeState.EXPIRED
+        result.object(1).endReason() == LifetimeEndReason.DEALLOCATED
+
+        when:
+        result.inputStructure().put(4, MemoryObject.heap(4, MALLOC, true))
+
+        then:
+        thrown(UnsupportedOperationException)
     }
 
     def "legacy views refuse an uninitialized pointer instead of losing it"() {
@@ -225,6 +279,8 @@ class MappingResultSpec extends Specification {
         then:
         thrown(IllegalArgumentException)
     }
+
+    private static PathOperation con(String expr) { new PathOperation.Constraint(expr) }
 
     private static MappingResult legacy(
             Map memory, Map states, Set inputs, Map env = [p: 1], Map values = [:]) {
