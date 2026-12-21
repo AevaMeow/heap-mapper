@@ -1,0 +1,272 @@
+package heapmapper
+
+import heapmapper.model.AllocationFamily
+import heapmapper.model.FieldKey
+import heapmapper.model.InfeasiblePathException
+import heapmapper.model.LegacyRepresentationException
+import heapmapper.model.LifetimeEndReason
+import heapmapper.model.LifetimeState
+import heapmapper.model.MemoryOrigin
+import heapmapper.model.PathOperation
+import heapmapper.model.PointerValue
+import heapmapper.model.ResultStatus
+import heapmapper.model.ViolationKind
+import heapmapper.mapper.AddressMapper
+import spock.lang.Specification
+
+class MapperMemoryStateSpec extends Specification {
+
+    private static final def KNOWN_1 = new PointerValue.KnownPtr(1)
+    private static final def KNOWN_2 = new PointerValue.KnownPtr(2)
+
+    def "objects of a linked-list shape are typed heap input objects"() {
+        when:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), asgn("x", "p.next"), con("x.key == 5")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.objects().keySet() == [1, 2] as Set
+        result.object(1).address() == 1
+        result.object(1).origin() == MemoryOrigin.HEAP
+        result.object(1).allocationFamily() == AllocationFamily.MALLOC
+        result.object(1).input()
+        result.object(1).lifetime() == LifetimeState.LIVE
+        result.object(1).endReason() == null
+        result.object(1).pointerFields() == [next: KNOWN_2]
+        result.object(1).scalarFields().isEmpty()
+        result.object(2).input()
+        result.object(2).lifetime() == LifetimeState.LIVE
+        result.object(2).pointerFields().isEmpty()
+        result.object(2).scalarFields() == [key: 5]
+        result.variables() == [p: KNOWN_1, x: KNOWN_2]
+        result.object(9) == null
+    }
+
+    def "pseudo-addresses are unique within one mapping and never reused"() {
+        when:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), con("q != NULL"), asgn("x", "p.next"), asgn("y", "q.next"),
+                fre("p"), fre("x"), mal("m"), con("z != NULL")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.objects().keySet() == [1, 2, 3, 4, 5, 6] as Set
+        result.objects().size() == 6
+        result.inputAddresses() == [1, 2, 3, 4, 6] as Set
+        result.variables() == [p: KNOWN_1, q: KNOWN_2, x: new PointerValue.KnownPtr(3),
+                               y: new PointerValue.KnownPtr(4), m: new PointerValue.KnownPtr(5),
+                               z: new PointerValue.KnownPtr(6)]
+
+        and:
+        new AddressMapper().processPath([con("p != NULL")]).object(1) != null
+    }
+
+    def "free ends the lifetime of the referenced object only"() {
+        when:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), con("q != NULL"), con("q.key == 7"), asgn("x", "p.next"),
+                fre("p"), fre("x")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.object(1).lifetime() == LifetimeState.EXPIRED
+        result.object(1).endReason() == LifetimeEndReason.DEALLOCATED
+        result.object(3).lifetime() == LifetimeState.EXPIRED
+        result.object(3).endReason() == LifetimeEndReason.DEALLOCATED
+        result.object(1).address() == 1
+        result.object(1).input()
+        result.object(1).pointerFields() == [next: new PointerValue.KnownPtr(3)]
+
+        and:
+        result.object(2).lifetime() == LifetimeState.LIVE
+        result.object(2).endReason() == null
+        result.object(2).scalarFields() == [key: 7]
+        result.nodeStates() == [1: "freed", 2: "allocated", 3: "freed"]
+    }
+
+    def "malloc creates a heap object outside the input structure"() {
+        when:
+        def result = new AddressMapper().processPath([mal("q"), der("q.key")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.objects().keySet() == [1] as Set
+        result.object(1).origin() == MemoryOrigin.HEAP
+        result.object(1).allocationFamily() == AllocationFamily.MALLOC
+        !result.object(1).input()
+        result.object(1).lifetime() == LifetimeState.LIVE
+        result.inputAddresses().isEmpty()
+    }
+
+    def "#description is reported for an expired object"() {
+        when:
+        def result = new AddressMapper().processPath(operations)
+
+        then:
+        result.status() == ResultStatus.VIOLATION
+        result.violationKind() == kind
+        result.terminalOperationIndex() == index
+        result.object(1).lifetime() == LifetimeState.EXPIRED
+        result.object(1).endReason() == LifetimeEndReason.DEALLOCATED
+        result.object(1).address() == 1
+        result.nodeStates()[1] == "freed"
+
+        where:
+        description   | operations                                      | kind                      | index
+        "use after free" | [con("p != NULL"), fre("p"), der("p.key")]  | ViolationKind.USE_AFTER_FREE | 2
+        "double free" | [con("p != NULL"), fre("p"), fre("p")]         | ViolationKind.DOUBLE_FREE    | 2
+    }
+
+    def "legacy views are derived from the typed objects"() {
+        given:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), asgn("x", "p.next"), con("x.key == 5"),
+                new PathOperation.Free("x"), der("p.key")])
+
+        expect:
+        result.memory() == [1: [next: 2], 2: [:]]
+        result.env() == [p: 1, x: 2]
+        result.values() == [(new FieldKey(2, "key")): 5]
+        result.nodeStates() == [1: "allocated", 2: "freed"]
+        result.inputAddresses() == [1, 2] as Set
+        result.pointerLinks() == [1: [next: 2], 2: [:]]
+        result.numericValues() == [2: [key: 5]]
+        result.constraints() == ["p != NULL", "x.key == 5"]
+    }
+
+    def "the returned state is an immutable snapshot"() {
+        given:
+        def result = new AddressMapper().processPath([con("p != NULL"), asgn("x", "p.next")])
+
+        when:
+        result.objects().put(3, heapmapper.model.MemoryObject.heap(3, AllocationFamily.MALLOC, true))
+
+        then:
+        thrown(UnsupportedOperationException)
+
+        when:
+        result.object(1).withPointerField("next", new PointerValue.NullPtr())
+
+        then:
+        result.object(1).pointerFields() == [next: KNOWN_2]
+        result.object(1).lifetime() == LifetimeState.LIVE
+    }
+
+    def "an uninitialized pointer is distinct from NULL and from an unknown pointer"() {
+        when:
+        def result = new AddressMapper().declareUninitialized("q").processPath([con("p != NULL")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.variables()["q"] instanceof PointerValue.UninitializedPtr
+        result.variables()["q"] != new PointerValue.NullPtr()
+        result.variables()["q"] != new PointerValue.UnknownPtr()
+        result.variables()["p"] == KNOWN_1
+        result.objects().keySet() == [1] as Set
+
+        and:
+        def nullResult = new AddressMapper().declareUninitialized("q").processPath([con("r == NULL")])
+        nullResult.variables()["r"] == new PointerValue.NullPtr()
+        nullResult.variables()["q"] instanceof PointerValue.UninitializedPtr
+        nullResult.objects().isEmpty()
+    }
+
+    def "using an uninitialized pointer as #description is a violation"() {
+        when:
+        def result = new AddressMapper().declareUninitialized("q").processPath(operations)
+
+        then:
+        result.status() == ResultStatus.VIOLATION
+        result.violationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+        result.terminalOperationIndex() == index
+        result.diagnostic() == "use of uninitialized pointer q"
+        result.variables()["q"] instanceof PointerValue.UninitializedPtr
+        result.inputAddresses().size() == objects
+        result.objects().values().every { it.lifetime() == LifetimeState.LIVE }
+
+        where:
+        description                       | operations                                           | index | objects
+        "a dereferenced pointer"          | [der("q.key")]                                       | 0     | 0
+        "a free argument"                 | [fre("q")]                                           | 0     | 0
+        "an operand of a NULL comparison" | [con("q != NULL")]                                   | 0     | 0
+        "an operand of a comparison"      | [con("p != NULL"), con("q == p")]                    | 1     | 1
+        "an assignment source"            | [con("p != NULL"), asgn("x", "q")]                   | 1     | 1
+        "a value stored into a field"     | [con("p != NULL"), asgn("p.next", "q")]               | 1     | 1
+        "a base of a numeric constraint"  | [con("q.key == 5")]                                  | 0     | 0
+    }
+
+    def "an uninitialized pointer is never turned into an object"() {
+        when:
+        def result = new AddressMapper().declareUninitialized("q")
+                .processPath([con("p != NULL"), fre("q")])
+
+        then:
+        result.status() == ResultStatus.VIOLATION
+        result.objects().keySet() == [1] as Set
+        result.inputAddresses() == [1] as Set
+        result.object(1).lifetime() == LifetimeState.LIVE
+        result.constraints() == ["p != NULL"]
+    }
+
+    def "an assignment initializes an uninitialized pointer"() {
+        when:
+        def result = new AddressMapper().declareUninitialized("q")
+                .processPath([con("p != NULL"), asgn("q", "p"), der("q.key")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.variables()["q"] == KNOWN_1
+        result.variables().values().every { !(it instanceof PointerValue.UninitializedPtr) }
+        result.env() == [p: 1, q: 1]
+        result.objects().keySet() == [1] as Set
+    }
+
+    def "an initialized former uninitialized pointer follows the ordinary rules"() {
+        when:
+        def aliased = new AddressMapper().declareUninitialized("q")
+                .processPath([con("p != NULL"), asgn("q", "p"), con("q == p"), der("q.key")])
+        new AddressMapper().declareUninitialized("q")
+                .processPath([con("p != NULL"), asgn("q", "p"), con("q != p")])
+
+        then:
+        aliased.status() == ResultStatus.SAFE
+        aliased.inputAddresses() == [1] as Set
+        thrown(InfeasiblePathException)
+    }
+
+    def "legacy views refuse a result that still holds an uninitialized pointer"() {
+        given:
+        def result = new AddressMapper().declareUninitialized("q").processPath([con("p != NULL")])
+
+        when:
+        result.env()
+
+        then:
+        def error = thrown(LegacyRepresentationException)
+        error instanceof IllegalArgumentException
+
+        when:
+        new heapmapper.codegen.CCodeGenerator().generate(result)
+
+        then:
+        thrown(LegacyRepresentationException)
+    }
+
+    def "an uninitialized pointer needs a valid variable name"() {
+        when:
+        new AddressMapper().declareUninitialized(name)
+
+        then:
+        thrown(IllegalArgumentException)
+
+        where:
+        name << ["NULL", "p.next", "", "1q"]
+    }
+
+    private static PathOperation con(String expr) { new PathOperation.Constraint(expr) }
+    private static PathOperation asgn(String lhs, String rhs) { new PathOperation.Assign(lhs, rhs) }
+    private static PathOperation fre(String variable) { new PathOperation.Free(variable) }
+    private static PathOperation der(String expr) { new PathOperation.Deref(expr) }
+    private static PathOperation mal(String variable) { new PathOperation.Malloc(variable) }
+}

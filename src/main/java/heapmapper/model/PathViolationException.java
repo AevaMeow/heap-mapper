@@ -30,4 +30,10 @@ public final class PathViolationException extends RuntimeException {
                 ViolationKind.DOUBLE_FREE,
                 "double free of pointer " + name);
     }
+
+    public static PathViolationException uninitializedPointerUse(String name) {
+        return new PathViolationException(
+                ViolationKind.UNINITIALIZED_POINTER_USE,
+                "use of uninitialized pointer " + name);
+    }
 }

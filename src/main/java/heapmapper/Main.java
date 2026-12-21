@@ -288,6 +288,7 @@ public final class Main {
             case DOUBLE_FREE ->
                     normalized.contains("double-free")
                             || normalized.contains("attempting double-free");
+            case UNINITIALIZED_POINTER_USE -> false;
         };
     }
 
@@ -296,6 +297,7 @@ public final class Main {
             case NULL_DEREFERENCE -> "null dereference";
             case USE_AFTER_FREE -> "use-after-free";
             case DOUBLE_FREE -> "double free";
+            case UNINITIALIZED_POINTER_USE -> "uninitialized pointer use";
         };
     }
 

@@ -872,6 +872,7 @@ public final class BenchmarkRunner {
             case DOUBLE_FREE ->
                     normalized.contains("double-free")
                             || normalized.contains("attempting double-free");
+            case UNINITIALIZED_POINTER_USE -> false;
         };
     }
 

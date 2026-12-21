@@ -21,10 +21,7 @@ public final class AddressMapper {
     private final StructureModel structure;
 
     private final Map<String, PointerValue> env = new LinkedHashMap<>();
-    private final Map<Integer, Map<String, PointerValue>> memory = new HashMap<>();
-    private final Map<FieldKey, Integer> values = new LinkedHashMap<>();
-    private final Map<Integer, String> nodeStates = new HashMap<>();
-    private final Set<Integer> inputAddresses = new HashSet<>();
+    private final Map<Integer, MemoryObject> objects = new LinkedHashMap<>();
     private final List<String> constraints = new ArrayList<>();
 
     private final List<String[]> aliases = new ArrayList<>();
@@ -51,6 +48,15 @@ public final class AddressMapper {
         this.rootVariable = rootVariable;
         this.targetFunction = targetFunction;
         this.structure = Objects.requireNonNull(structure, "structure");
+    }
+
+    public AddressMapper declareUninitialized(String variable) {
+        Objects.requireNonNull(variable, "variable");
+        if ("NULL".equals(variable) || !NAME_RE.matcher(variable).matches()) {
+            throw new IllegalArgumentException("invalid pointer variable name: " + variable);
+        }
+        env.put(variable, new PointerValue.UninitializedPtr());
+        return this;
     }
 
     public MappingResult processPath(List<PathOperation> operations) {
@@ -93,6 +99,8 @@ public final class AddressMapper {
         String op  = m.group("op");
         Term right = parseTerm(m.group("right"));
         constraints.add(normalized);
+        requireInitialized(left);
+        requireInitialized(right);
 
         if (isNumericConstraint(left, right)) {
             applyNumericConstraint(left, op, right);
@@ -110,14 +118,15 @@ public final class AddressMapper {
         Term rhs = parseTerm(normalizeExpr(rhsExpr));
         switch (lhs) {
             case Term.VarTerm(var name) -> {
-                PointerValue value = readPointer(rhs, true);
+                PointerValue value = requireInitialized(readPointer(rhs, true), rhsExpr);
                 if (value instanceof PointerValue.UnknownPtr) {
                     value = new PointerValue.KnownPtr(newAddress(true));
                     writePointer(rhs, value);
                 }
                 setVariable(name, value);
             }
-            case Term.FieldTerm(var base, var field) -> writePointerField(base, field, readPointer(rhs, false));
+            case Term.FieldTerm(var base, var field) -> writePointerField(
+                    base, field, requireInitialized(readPointer(rhs, false), rhsExpr));
             default -> throw new IllegalArgumentException(
                     "left side of assignment must be variable or pointer field: " + lhsExpr);
         }
@@ -126,17 +135,20 @@ public final class AddressMapper {
     private void free(String variable) {
         PointerValue val = getVariableValue(variable);
         if (val instanceof PointerValue.NullPtr) return;
+        if (val instanceof PointerValue.UninitializedPtr) {
+            throw PathViolationException.uninitializedPointerUse(variable);
+        }
         if (val instanceof PointerValue.UnknownPtr) {
             int addr = newAddress(true);
             setVariable(variable, new PointerValue.KnownPtr(addr));
-            nodeStates.put(addr, "freed");
-            return;
+            val = new PointerValue.KnownPtr(addr);
         }
         int addr = ((PointerValue.KnownPtr) val).address();
-        if ("freed".equals(nodeStates.get(addr))) {
+        MemoryObject object = Objects.requireNonNull(objects.get(addr), "object " + addr);
+        if (object.lifetime() == LifetimeState.EXPIRED) {
             throw PathViolationException.doubleFree(variable);
         }
-        nodeStates.put(addr, "freed");
+        objects.put(addr, object.expire(LifetimeEndReason.DEALLOCATED));
     }
 
     private void dereference(String expr) {
@@ -147,7 +159,7 @@ public final class AddressMapper {
         }
         structure.requireField(field);
         int addr = ensureVariableNonNull(base);
-        ensureNotFreed(addr, base);
+        requireLive(addr, base);
     }
 
     private void applyNumericConstraint(Term left, String op, Term right) {
@@ -155,16 +167,16 @@ public final class AddressMapper {
             throw new IllegalArgumentException("only numeric equality constraints are supported");
         }
         Term.FieldTerm ft = (left instanceof Term.FieldTerm f) ? f : (Term.FieldTerm) right;
-        Term.IntTerm   it = (left instanceof Term.IntTerm   i) ? i : (Term.IntTerm)   right;
+        Term.IntTerm   it = (left instanceof Term.IntTerm   i) ? i : (Term.IntTerm) right;
         structure.requireIntegerField(ft.field());
         int addr = ensureVariableNonNull(ft.base());
-        ensureNotFreed(addr, ft.base());
-        var key  = new FieldKey(addr, ft.field());
-        if (values.containsKey(key) && !values.get(key).equals(it.value())) {
+        MemoryObject object = requireLive(addr, ft.base());
+        Integer existing = object.scalarFields().get(ft.field());
+        if (existing != null && !existing.equals(it.value())) {
             throw new InfeasiblePathException(
                     "conflicting numeric constraint for " + ft.base() + "." + ft.field());
         }
-        values.put(key, it.value());
+        objects.put(addr, object.withScalarField(ft.field(), it.value()));
     }
 
     private void applyPointerEquality(Term left, Term right) {
@@ -271,21 +283,35 @@ public final class AddressMapper {
             case Term.FieldTerm(var base, var field) -> {
                 structure.requirePointerField(field);
                 int baseAddr = ensureVariableNonNull(base);
-                ensureNotFreed(baseAddr, base);
-                var fields = memory.computeIfAbsent(baseAddr, k -> new HashMap<>());
-                if (!fields.containsKey(field)) {
-                    if (createMissingField) {
-                        var addr = new PointerValue.KnownPtr(newAddress(true));
-                        fields.put(field, addr);
-                        yield addr;
-                    }
-                    yield new PointerValue.UnknownPtr();
-                }
-                yield fields.get(field);
+                MemoryObject baseObject = requireLive(baseAddr, base);
+                PointerValue existing = baseObject.pointerFields().get(field);
+                if (existing != null) yield existing;
+                if (!createMissingField) yield new PointerValue.UnknownPtr();
+                var created = new PointerValue.KnownPtr(newAddress(true));
+                objects.put(baseAddr, baseObject.withPointerField(field, created));
+                yield created;
             }
             case Term.IntTerm(var v) ->
                 throw new IllegalArgumentException("integer term cannot be used as a pointer");
         };
+    }
+
+    private void requireInitialized(Term term) {
+        String variable = switch (term) {
+            case Term.VarTerm(var name) -> name;
+            case Term.FieldTerm(var base, var field) -> base;
+            default -> null;
+        };
+        if (variable != null && env.get(variable) instanceof PointerValue.UninitializedPtr) {
+            throw PathViolationException.uninitializedPointerUse(variable);
+        }
+    }
+
+    private static PointerValue requireInitialized(PointerValue value, String expression) {
+        if (value instanceof PointerValue.UninitializedPtr) {
+            throw PathViolationException.uninitializedPointerUse(expression);
+        }
+        return value;
     }
 
     private void writePointer(Term term, PointerValue value) {
@@ -302,15 +328,14 @@ public final class AddressMapper {
         PointerValue resolved = (value instanceof PointerValue.UnknownPtr)
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         int baseAddr = ensureVariableNonNull(base);
-        ensureNotFreed(baseAddr, base);
-        var fields   = memory.computeIfAbsent(baseAddr, k -> new HashMap<>());
-        PointerValue existing = fields.get(field);
+        MemoryObject baseObject = requireLive(baseAddr, base);
+        PointerValue existing = baseObject.pointerFields().get(field);
         if (existing != null
                 && !(existing instanceof PointerValue.UnknownPtr)
                 && !existing.equals(resolved)) {
             throw new InfeasiblePathException(base + "." + field + " has conflicting pointer values");
         }
-        fields.put(field, resolved);
+        objects.put(baseAddr, baseObject.withPointerField(field, resolved));
     }
 
     private void setVariable(String variable, PointerValue value) {
@@ -318,6 +343,7 @@ public final class AddressMapper {
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         Set<String>   group  = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
+        known.removeIf(v -> v instanceof PointerValue.UninitializedPtr);
         if (!known.isEmpty() && known.stream().anyMatch(v -> !v.equals(resolved))) {
             throw InfeasiblePathException.pointerEqualityConflict();
         }
@@ -346,6 +372,9 @@ public final class AddressMapper {
 
     private int ensureVariableNonNull(String variable) {
         PointerValue val = getVariableValue(variable);
+        if (val instanceof PointerValue.UninitializedPtr) {
+            throw PathViolationException.uninitializedPointerUse(variable);
+        }
         if (val instanceof PointerValue.NullPtr) {
             throw PathViolationException.nullDereference(variable);
         }
@@ -357,17 +386,17 @@ public final class AddressMapper {
         return ((PointerValue.KnownPtr) val).address();
     }
 
-    private void ensureNotFreed(int address, String variable) {
-        if ("freed".equals(nodeStates.get(address))) {
+    private MemoryObject requireLive(int address, String variable) {
+        MemoryObject object = Objects.requireNonNull(objects.get(address), "object " + address);
+        if (object.lifetime() == LifetimeState.EXPIRED) {
             throw PathViolationException.useAfterFree(variable);
         }
+        return object;
     }
 
     private int newAddress(boolean inputNode) {
         int addr = nextAddress++;
-        memory.put(addr, new HashMap<>());
-        nodeStates.put(addr, "allocated");
-        if (inputNode) inputAddresses.add(addr);
+        objects.put(addr, MemoryObject.heap(addr, AllocationFamily.MALLOC, inputNode));
         return addr;
     }
 
@@ -453,32 +482,9 @@ public final class AddressMapper {
 
     private MappingResult buildResult() {
         materializeInequalityVariables();
-
-        Map<Integer, Map<String, Integer>> resultMemory = new HashMap<>();
-        for (var e : memory.entrySet()) {
-            Map<String, Integer> fields = new HashMap<>();
-            for (var fe : e.getValue().entrySet()) fields.put(fe.getKey(), toNullable(fe.getValue()));
-            resultMemory.put(e.getKey(), fields);
-        }
-
-        Map<String, Integer> resultEnv = new LinkedHashMap<>();
-        new TreeMap<>(env).forEach((k, v) -> resultEnv.put(k, toNullable(v)));
-
         return new MappingResult(
-                resultMemory, resultEnv,
-                new LinkedHashMap<>(values),
-                new HashMap<>(nodeStates),
-                new HashSet<>(inputAddresses),
-                new ArrayList<>(constraints),
+                objects, env, constraints,
                 targetFunction, rootVariable, structure,
                 resultStatus, violationKind, diagnostic, terminalOperationIndex);
-    }
-
-    private static Integer toNullable(PointerValue pv) {
-        return switch (pv) {
-            case PointerValue.NullPtr()      -> null;
-            case PointerValue.KnownPtr(var a) -> a;
-            case PointerValue.UnknownPtr()   -> null;
-        };
     }
 }
