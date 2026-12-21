@@ -22,6 +22,8 @@ public final class AddressMapper {
 
     private final Map<String, PointerValue> env = new LinkedHashMap<>();
     private final Map<Integer, MemoryObject> objects = new LinkedHashMap<>();
+    private final Map<Integer, MemoryObject> entryObjects = new LinkedHashMap<>();
+    private final Set<Integer> provisionalAddresses = new LinkedHashSet<>();
     private final List<String> constraints = new ArrayList<>();
 
     private final Set<String> declaredVariables = new LinkedHashSet<>();
@@ -57,6 +59,8 @@ public final class AddressMapper {
                 evalOperation(operations.get(index));
             } catch (InfeasiblePathException infeasible) {
                 throw infeasible.atOperation(index);
+            } catch (UnsupportedMergeException unsupported) {
+                throw unsupported.atOperation(index);
             } catch (PathViolationException violation) {
                 resultStatus = ResultStatus.VIOLATION;
                 violationKind = violation.kind();
@@ -162,6 +166,7 @@ public final class AddressMapper {
             throw PathViolationException.doubleFree(variable);
         }
         objects.put(addr, object.expire(LifetimeEndReason.DEALLOCATED));
+        provisionalAddresses.remove(addr);
     }
 
     private void dereference(String expr) {
@@ -190,6 +195,11 @@ public final class AddressMapper {
                     "conflicting numeric constraint for " + ft.base() + "." + ft.field());
         }
         objects.put(addr, object.withScalarField(ft.field(), it.value()));
+        provisionalAddresses.remove(addr);
+        MemoryObject entry = entryObjects.get(addr);
+        if (entry != null && !entry.scalarFields().containsKey(ft.field())) {
+            entryObjects.put(addr, entry.withScalarField(ft.field(), it.value()));
+        }
     }
 
     private void applyPointerEquality(Term left, Term right) {
@@ -212,8 +222,8 @@ public final class AddressMapper {
             writePointer(left, rv);
         } else if (rv instanceof PointerValue.UnknownPtr) {
             writePointer(right, lv);
-        } else if (!lv.equals(rv)) {
-            throw InfeasiblePathException.pointerEqualityConflict();
+        } else {
+            unifyValues(lv, rv);
         }
     }
 
@@ -257,11 +267,76 @@ public final class AddressMapper {
         combined.addAll(aliasGroup(right));
 
         Set<PointerValue> known = knownValuesFor(combined);
-        if (known.size() > 1) throw InfeasiblePathException.pointerEqualityConflict();
+        if (known.size() > 1) unifyValues(known);
 
         aliases.add(new String[]{left, right});
+        known = knownValuesFor(combined);
         if (!known.isEmpty()) setAliasGroupValue(combined, known.iterator().next());
         checkInequalities();
+    }
+
+    private void unifyValues(Collection<PointerValue> values) {
+        PointerValue unified = null;
+        for (PointerValue value : values) {
+            unified = unified == null ? value : unifyValues(unified, value);
+        }
+    }
+
+    private PointerValue unifyValues(PointerValue first, PointerValue second) {
+        if (first.equals(second)) return first;
+        if (first instanceof PointerValue.KnownPtr firstAddress
+                && second instanceof PointerValue.KnownPtr secondAddress) {
+            return new PointerValue.KnownPtr(
+                    unifyAddresses(firstAddress.address(), secondAddress.address()));
+        }
+        throw InfeasiblePathException.pointerEqualityConflict();
+    }
+
+    private int unifyAddresses(int first, int second) {
+        if (first == second) return first;
+        boolean firstLoose = provisionalAddresses.contains(first);
+        boolean secondLoose = provisionalAddresses.contains(second);
+        if (!firstLoose && !secondLoose) {
+            if (hasContradictingFields(first, second)) {
+                throw InfeasiblePathException.pointerEqualityConflict();
+            }
+            throw new UnsupportedMergeException(first, second);
+        }
+        int keep = firstLoose && secondLoose ? Math.min(first, second)
+                : firstLoose ? second : first;
+        int drop = keep == first ? second : first;
+        for (MemoryObject object : objects.values()) {
+            if (object.pointerFields().containsValue(new PointerValue.KnownPtr(drop))) {
+                throw new IllegalStateException(
+                        "provisional object is referenced from a field: " + drop);
+            }
+        }
+        objects.remove(drop);
+        entryObjects.remove(drop);
+        provisionalAddresses.remove(drop);
+        PointerValue replacement = new PointerValue.KnownPtr(keep);
+        env.replaceAll((name, value) ->
+                value instanceof PointerValue.KnownPtr known && known.address() == drop
+                        ? replacement : value);
+        return keep;
+    }
+
+    private boolean hasContradictingFields(int first, int second) {
+        MemoryObject firstObject = objects.get(first);
+        MemoryObject secondObject = objects.get(second);
+        for (var scalar : firstObject.scalarFields().entrySet()) {
+            Integer other = secondObject.scalarFields().get(scalar.getKey());
+            if (other != null && !other.equals(scalar.getValue())) return true;
+        }
+        for (var pointer : firstObject.pointerFields().entrySet()) {
+            PointerValue other = secondObject.pointerFields().get(pointer.getKey());
+            if (other != null && isNullVersusObject(pointer.getValue(), other)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isNullVersusObject(PointerValue first, PointerValue second) {
+        return (first instanceof PointerValue.NullPtr) != (second instanceof PointerValue.NullPtr);
     }
 
     private void recordInequality(String left, String right) {
@@ -300,9 +375,8 @@ public final class AddressMapper {
                 PointerValue existing = baseObject.pointerFields().get(field);
                 if (existing != null) yield existing;
                 if (!createMissingField) yield new PointerValue.UnknownPtr();
-                var created = new PointerValue.KnownPtr(newAddress(true));
-                objects.put(baseAddr, baseObject.withPointerField(field, created));
-                yield created;
+                yield storePointerField(baseAddr, baseObject, field,
+                        new PointerValue.KnownPtr(newAddress(true)));
             }
             case Term.IntTerm(var v) ->
                 throw new IllegalArgumentException("integer term cannot be used as a pointer");
@@ -348,7 +422,21 @@ public final class AddressMapper {
                 && !existing.equals(resolved)) {
             throw new InfeasiblePathException(base + "." + field + " has conflicting pointer values");
         }
-        objects.put(baseAddr, baseObject.withPointerField(field, resolved));
+        storePointerField(baseAddr, baseObject, field, resolved);
+    }
+
+    private PointerValue storePointerField(
+            int baseAddress, MemoryObject base, String field, PointerValue value) {
+        objects.put(baseAddress, base.withPointerField(field, value));
+        provisionalAddresses.remove(baseAddress);
+        if (value instanceof PointerValue.KnownPtr known) {
+            provisionalAddresses.remove(known.address());
+        }
+        MemoryObject entry = entryObjects.get(baseAddress);
+        if (entry != null && !entry.pointerFields().containsKey(field)) {
+            entryObjects.put(baseAddress, entry.withPointerField(field, value));
+        }
+        return value;
     }
 
     private void setVariable(String variable, PointerValue value) {
@@ -356,10 +444,14 @@ public final class AddressMapper {
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         Set<String>   group  = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
-        if (!known.isEmpty() && known.stream().anyMatch(v -> !v.equals(resolved))) {
-            throw InfeasiblePathException.pointerEqualityConflict();
+        if (known.isEmpty()) {
+            setAliasGroupValue(group, resolved);
+        } else {
+            List<PointerValue> values = new ArrayList<>(known);
+            values.add(resolved);
+            unifyValues(values);
+            setAliasGroupValue(group, knownValuesFor(group).iterator().next());
         }
-        setAliasGroupValue(group, resolved);
         checkInequalities();
     }
 
@@ -438,7 +530,12 @@ public final class AddressMapper {
 
     private int newAddress(boolean inputNode) {
         int addr = nextAddress++;
-        objects.put(addr, MemoryObject.heap(addr, AllocationFamily.MALLOC, inputNode));
+        MemoryObject created = MemoryObject.heap(addr, AllocationFamily.MALLOC, inputNode);
+        objects.put(addr, created);
+        if (inputNode) {
+            entryObjects.put(addr, created);
+            provisionalAddresses.add(addr);
+        }
         return addr;
     }
 
@@ -525,7 +622,7 @@ public final class AddressMapper {
     private MappingResult buildResult() {
         materializeInequalityVariables();
         return new MappingResult(
-                objects, env, constraints,
+                objects, entryObjects, env, constraints,
                 targetFunction, rootVariable, structure,
                 resultStatus, violationKind, diagnostic, terminalOperationIndex);
     }

@@ -280,6 +280,86 @@ class MappingResultSpec extends Specification {
         thrown(IllegalArgumentException)
     }
 
+    def "the stored input structure does not depend on the current object state"() {
+        given:
+        def entry = MemoryObject.heap(1, MALLOC, true)
+                .withScalarField("key", 1)
+                .withPointerField("next", new PointerValue.NullPtr())
+        def current = MemoryObject.heap(1, MALLOC, true)
+                .withScalarField("key", 2)
+                .withPointerField("next", new PointerValue.KnownPtr(3))
+        def loose = MemoryObject.heap(3, MALLOC, false).withScalarField("key", 9)
+        def result = new MappingResult(
+                [1: current, 3: loose], [1: entry], [:], [], "inspect", "p", NODE,
+                ResultStatus.SAFE, null, "", null)
+
+        expect:
+        result.inputStructure().get(1).is(entry)
+        result.object(1).is(current)
+        result.inputStructure().get(1).scalarFields() == [key: 1]
+        result.inputStructure().get(1).pointerFields() == [next: new PointerValue.NullPtr()]
+        result.object(1).scalarFields() == [key: 2]
+        result.object(1).pointerFields() == [next: new PointerValue.KnownPtr(3)]
+        result.memory() == [1: [next: null], 3: [:]]
+        result.values() == [(new FieldKey(1, "key")): 1, (new FieldKey(3, "key")): 9]
+        result.numericValues() == [1: [key: 1]]
+        result.pointerLinks() == [1: [next: null]]
+        result.nodeStates() == [1: "allocated", 3: "allocated"]
+    }
+
+    def "an input structure that #description is rejected"() {
+        when:
+        new MappingResult(
+                [1: CURRENT, 3: LOOSE], entry, [:], [], "inspect", "p", NODE,
+                ResultStatus.SAFE, null, "", null)
+
+        then:
+        thrown(IllegalArgumentException)
+
+        where:
+        description                            | entry
+        "omits an input object"                | [:]
+        "also describes a non-input object"    | [1: CURRENT, 3: LOOSE]
+        "gives an expired entry state"         | [1: CURRENT.expire(LifetimeEndReason.DEALLOCATED)]
+        "changes the origin of the object"     | [1: MemoryObject.automatic(1)]
+        "marks the entry state as non-input"   | [1: MemoryObject.heap(1, MALLOC, false)]
+        "belongs to another address"           | [2: CURRENT]
+    }
+
+    def "input structure collections are independent of their sources and unmodifiable"() {
+        given:
+        def pointers = [next: new PointerValue.NullPtr()]
+        def scalars = [key: 1]
+        def entry = new MemoryObject(
+                1, MemoryOrigin.HEAP, MALLOC, LifetimeState.LIVE, null, true, pointers, scalars)
+        def result = new MappingResult(
+                [1: entry], [1: entry], [:], [], "inspect", "p", NODE,
+                ResultStatus.SAFE, null, "", null)
+
+        when:
+        pointers.next = new PointerValue.KnownPtr(7)
+        scalars.key = 7
+
+        then:
+        result.inputStructure().get(1).pointerFields() == [next: new PointerValue.NullPtr()]
+        result.inputStructure().get(1).scalarFields() == [key: 1]
+
+        when:
+        result.inputStructure().put(9, MemoryObject.heap(9, MALLOC, true))
+
+        then:
+        thrown(UnsupportedOperationException)
+
+        when:
+        result.inputStructure().get(1).pointerFields().put("prev", new PointerValue.NullPtr())
+
+        then:
+        thrown(UnsupportedOperationException)
+    }
+
+    private static final def CURRENT = MemoryObject.heap(1, MALLOC, true).withScalarField("key", 2)
+    private static final def LOOSE = MemoryObject.heap(3, MALLOC, false)
+
     private static PathOperation con(String expr) { new PathOperation.Constraint(expr) }
 
     private static MappingResult legacy(

@@ -5,6 +5,7 @@ import java.util.*;
 public final class MappingResult {
 
     private final Map<Integer, MemoryObject> objects;
+    private final Map<Integer, MemoryObject> inputStructure;
     private final Map<String, PointerValue> variables;
     private final List<String> constraints;
     private final String targetFunction;
@@ -26,7 +27,25 @@ public final class MappingResult {
             ViolationKind violationKind,
             String diagnostic,
             Integer terminalOperationIndex) {
+        this(objects, entryStructureOf(objects), variables, constraints, targetFunction,
+                rootVariable, structure, status, violationKind, diagnostic,
+                terminalOperationIndex);
+    }
+
+    public MappingResult(
+            Map<Integer, MemoryObject> objects,
+            Map<Integer, MemoryObject> inputStructure,
+            Map<String, PointerValue> variables,
+            List<String> constraints,
+            String targetFunction,
+            String rootVariable,
+            StructureModel structure,
+            ResultStatus status,
+            ViolationKind violationKind,
+            String diagnostic,
+            Integer terminalOperationIndex) {
         this.objects = copyObjects(objects);
+        this.inputStructure = copyInputStructure(this.objects, inputStructure);
         this.variables = copyVariables(variables);
         this.constraints = Collections.unmodifiableList(copyConstraints(constraints));
         this.targetFunction = Objects.requireNonNull(targetFunction, "target function");
@@ -61,7 +80,7 @@ public final class MappingResult {
     }
 
     public Map<Integer, MemoryObject> objects()         { return objects; }
-    public Map<Integer, MemoryObject> inputStructure()  { return computeInputStructure(); }
+    public Map<Integer, MemoryObject> inputStructure()  { return inputStructure; }
     public Map<String, PointerValue> variables()        { return variables; }
     public MemoryObject object(int address)             { return objects.get(address); }
     public Map<Integer, Map<String, Integer>> memory()  { return legacyMemory(); }
@@ -104,7 +123,7 @@ public final class MappingResult {
         var result = new LinkedHashMap<Integer, Map<String, Integer>>();
         objects.forEach((address, object) -> {
             var fields = new LinkedHashMap<String, Integer>();
-            object.pointerFields().forEach((field, value) -> {
+            witnessedState(address, object).pointerFields().forEach((field, value) -> {
                 if (!(value instanceof PointerValue.UnknownPtr)) {
                     fields.put(field, legacyAddress(value, "object field " + address + "." + field));
                 }
@@ -124,25 +143,13 @@ public final class MappingResult {
         return Collections.unmodifiableMap(result);
     }
 
-    private Map<Integer, MemoryObject> computeInputStructure() {
-        var result = new LinkedHashMap<Integer, MemoryObject>();
-        objects.forEach((address, object) -> {
-            if (object.input()) result.put(address, entryState(object));
-        });
-        return Collections.unmodifiableMap(result);
-    }
-
-    private static MemoryObject entryState(MemoryObject object) {
-        return object.lifetime() == LifetimeState.LIVE
-                ? object
-                : new MemoryObject(object.address(), object.origin(),
-                        object.allocationFamily(), LifetimeState.LIVE, null, true,
-                        object.pointerFields(), object.scalarFields());
+    private MemoryObject witnessedState(int address, MemoryObject current) {
+        return current.input() ? inputStructure.get(address) : current;
     }
 
     private Map<FieldKey, Integer> legacyValues() {
         var result = new LinkedHashMap<FieldKey, Integer>();
-        objects.forEach((address, object) -> object.scalarFields().forEach(
+        objects.forEach((address, object) -> witnessedState(address, object).scalarFields().forEach(
                 (field, value) -> result.put(new FieldKey(address, field), value)));
         return Collections.unmodifiableMap(result);
     }
@@ -194,6 +201,46 @@ public final class MappingResult {
         variables.forEach((name, value) -> copy.put(
                 Objects.requireNonNull(name, "pointer variable name"),
                 Objects.requireNonNull(value, "pointer variable value")));
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static Map<Integer, MemoryObject> entryStructureOf(Map<Integer, MemoryObject> objects) {
+        var result = new LinkedHashMap<Integer, MemoryObject>();
+        objects.forEach((address, object) -> {
+            if (!object.input()) return;
+            result.put(address, object.lifetime() == LifetimeState.LIVE
+                    ? object
+                    : new MemoryObject(object.address(), object.origin(),
+                            object.allocationFamily(), LifetimeState.LIVE, null, true,
+                            object.pointerFields(), object.scalarFields()));
+        });
+        return result;
+    }
+
+    private static Map<Integer, MemoryObject> copyInputStructure(
+            Map<Integer, MemoryObject> objects, Map<Integer, MemoryObject> inputStructure) {
+        Objects.requireNonNull(inputStructure, "input structure");
+        Set<Integer> inputs = new LinkedHashSet<>();
+        objects.forEach((address, object) -> {
+            if (object.input()) inputs.add(address);
+        });
+        if (!inputs.equals(inputStructure.keySet())) {
+            throw new IllegalArgumentException(
+                    "input structure must describe exactly the input objects");
+        }
+        var copy = new LinkedHashMap<Integer, MemoryObject>();
+        inputStructure.forEach((address, entry) -> {
+            MemoryObject current = objects.get(address);
+            Objects.requireNonNull(entry, "input structure object");
+            if (!entry.input() || entry.address() != address
+                    || entry.lifetime() != LifetimeState.LIVE
+                    || entry.origin() != current.origin()
+                    || entry.allocationFamily() != current.allocationFamily()) {
+                throw new IllegalArgumentException(
+                        "input structure object is not a live entry state of " + address);
+            }
+            copy.put(address, entry);
+        });
         return Collections.unmodifiableMap(copy);
     }
 

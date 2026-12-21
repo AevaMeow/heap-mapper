@@ -131,8 +131,8 @@
       "id": "I05-equality-conflict",
       "category": "aliasing",
       "input": "cases/I05-equality-conflict.json",
-      "expected": "unsat",
-      "expected_diagnostic": "conflicting pointer equality constraints"
+      "expected": "safe",
+      "expected_nodes": 1
     },
     {
       "id": "I06-inequality-conflict",

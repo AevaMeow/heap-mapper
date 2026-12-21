@@ -37,10 +37,25 @@ class MapperSpec extends Specification {
 
         where:
         description                   | ops                                                          | expectedMessage
-        "pointer equality conflict"   | [con("p != NULL"),  con("q != NULL"),  con("p == q")]         | "conflicting pointer equality"
+        "pointer equality conflict"   | [con("q == NULL"),  con("p != NULL"),  con("p == q")]         | "conflicting pointer equality"
         "pointer inequality conflict" | [con("p != NULL"),  con("q == p"),     con("p != q")]         | "conflicting pointer inequality"
         "field nullability conflict"  | [con("p != NULL"),  con("p.next == NULL"), asgn("x", "p.next"), con("x != NULL")] | "both NULL and non-NULL"
         "numeric conflict"            | [con("p != NULL"), con("p.key == 5"), con("p.key == 7")]       | "conflicting numeric constraint"
+    }
+
+    def "compatible equality constraints share one object"() {
+        when:
+        def result = new AddressMapper().processPath(
+                [con("p != NULL"), con("q != NULL"), con("p == q")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.env().get("p") == 1
+        result.env().get("q") == 1
+        result.objects().keySet() == [1] as Set
+        result.inputAddresses() == [1] as Set
+        result.inputStructure().keySet() == [1] as Set
+        result.constraints() == ["p != NULL", "q != NULL", "p == q"]
     }
 
     def "preserves input model for reachable violation: #description"() {

@@ -316,6 +316,50 @@ class MapperMemoryStateSpec extends Specification {
         thrown(LegacyRepresentationException)
     }
 
+    def "the input structure keeps the first written values while variables and lifetimes change"() {
+        when:
+        def result = new AddressMapper().processPath([
+                con("p != NULL"), asgn("x", "p.next"), con("p.key == 1"), con("x.key == 2"),
+                fre("x"), asgn("x", "NULL"), con("p.next != NULL")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.variables() == [p: KNOWN_1, x: new PointerValue.NullPtr()]
+        result.object(2).lifetime() == LifetimeState.EXPIRED
+        result.object(2).endReason() == LifetimeEndReason.DEALLOCATED
+
+        and:
+        result.inputStructure().keySet() == [1, 2] as Set
+        result.inputStructure().get(1).lifetime() == LifetimeState.LIVE
+        result.inputStructure().get(1).pointerFields() == [next: KNOWN_2]
+        result.inputStructure().get(1).scalarFields() == [key: 1]
+        result.inputStructure().get(2).lifetime() == LifetimeState.LIVE
+        result.inputStructure().get(2).endReason() == null
+        result.inputStructure().get(2).scalarFields() == [key: 2]
+
+        and:
+        result.memory() == [1: [next: 2], 2: [:]]
+        result.values() == [(new FieldKey(1, "key")): 1, (new FieldKey(2, "key")): 2]
+        result.nodeStates() == [1: "allocated", 2: "freed"]
+    }
+
+    def "a field written later is part of the input structure but not of an earlier result"() {
+        given:
+        def mapper = new AddressMapper()
+
+        when:
+        def before = mapper.processPath([con("p != NULL")])
+        def after = mapper.processPath([asgn("x", "p.next"), con("p.key == 3")])
+
+        then:
+        before.inputStructure().get(1).pointerFields().isEmpty()
+        before.inputStructure().get(1).scalarFields().isEmpty()
+        after.inputStructure().get(1).pointerFields() == [next: KNOWN_2]
+        after.inputStructure().get(1).scalarFields() == [key: 3]
+        after.memory() == [1: [next: 2], 2: [:]]
+        after.inputStructure().keySet() == [1, 2] as Set
+    }
+
     private static PathOperation uninitialized(String variable) {
         new PathOperation.Declare(variable, new PointerValue.UninitializedPtr())
     }
