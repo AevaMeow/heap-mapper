@@ -1,0 +1,7 @@
+{
+  "max_objects": 2,
+  "allow_null_root": true,
+  "allow_cycles": false,
+  "allow_shared": false,
+  "shape": "LINEAR_LIST"
+}
