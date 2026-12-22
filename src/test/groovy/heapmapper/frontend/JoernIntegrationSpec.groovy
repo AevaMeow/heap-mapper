@@ -22,6 +22,7 @@ import heapmapper.generator.GeneratedTestDataGenerator
 import heapmapper.generator.TestDataGenerationResult
 import heapmapper.model.FieldModel
 import heapmapper.model.PathOperation
+import heapmapper.model.PointerValue
 import heapmapper.model.ResultStatus
 import heapmapper.model.ViolationKind
 import heapmapper.pipeline.SourceTargetBatchOrchestrator
@@ -567,6 +568,7 @@ class JoernIntegrationSpec extends Specification {
         translated.document().targetFunction() == "inspect"
         translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.UninitializedPtr()),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Constraint("second != NULL"),
             new PathOperation.Constraint("second.value == 42"),
@@ -579,9 +581,10 @@ class JoernIntegrationSpec extends Specification {
             OperationPhase.RUNTIME_PATH_OPERATION,
             OperationPhase.RUNTIME_PATH_OPERATION,
             OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
             OperationPhase.TARGET_OPERATION
         ]
-        translated.provenance()[4].location().line() == 22
+        translated.provenance()[5].location().line() == 22
         translated.provenance().findAll {
             it.phase() == OperationPhase.INITIAL_STATE_CONSTRAINT
         }*.operationIndex() == [0]
@@ -592,7 +595,7 @@ class JoernIntegrationSpec extends Specification {
         def mapping = ((TestDataGenerationResult.Success) generation).mapping()
         mapping.status() == ResultStatus.VIOLATION
         mapping.violationKind() == ViolationKind.USE_AFTER_FREE
-        mapping.terminalOperationIndex() == 5
+        mapping.terminalOperationIndex() == 6
         generated.objects()*.id() == ["object_1", "object_2"]
         ((GeneratedTestData.ObjectReference) generated.root()).objectId() == "object_1"
         ((GeneratedTestData.ObjectReference) generated.objects()[0]
@@ -704,6 +707,80 @@ class JoernIntegrationSpec extends Specification {
         ((GeneratedTestData.ObjectReference) root.pointerFields()["next"]).objectId() ==
             "object_2"
         second.scalarFields()["value"].value() == 42
+    }
+
+    @Requires({ System.getProperty("heapmapper.joern.cli") != null })
+    def "declares the local pointer of a real source path before its first definition"() {
+        given:
+        def source = Path.of("examples/source/guarded_chain.c").toAbsolutePath()
+        def target = new TargetPoint(
+            "inspect_chain",
+            new SourceLocation(source.toString(), 20, 18)
+        )
+        def frontend = new JoernSourceFrontend(
+            Path.of(System.getProperty("heapmapper.joern.cli"))
+        )
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(source, target))
+        def slice = ((SourceAnalysisResult.Success) result).slice()
+        def structure = new CpgStructureExtractor().extract(slice)
+        def path = new CpgPathExtractor().extract(slice, target)
+        def translated = new CpgToPathTranslator().translate(
+            path, structure, ENTRY_POINTERS.resolve(slice, path).symbolId())
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+        path.elements()*.kind() == [
+            CpgPathElement.Kind.CONTROL_PREDICATE,
+            CpgPathElement.Kind.POINTER_ASSIGNMENT,
+            CpgPathElement.Kind.CONTROL_PREDICATE,
+            CpgPathElement.Kind.CONTROL_PREDICATE,
+            CpgPathElement.Kind.TARGET
+        ]
+        path.elements()*.provenance()*.location()*.line() == [10, 13, 14, 17, 20]
+        def declarationId = path.elements()[1].definitions()*.declarationId().first()
+        declarationId.startsWith("node:")
+        declarationId != path.elements()[1].nodeId()
+
+        and:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.UninitializedPtr()),
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Constraint("second != NULL"),
+            new PathOperation.Constraint("second.value == 42"),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()*.operationIndex() == [0, 1, 2, 3, 4, 5]
+        translated.provenance()*.phase() == [
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance()*.location()*.line() == [10, 13, 13, 14, 17, 20]
+        translated.provenance()*.cpgNodeIds() == [
+            [path.elements()[0].nodeId()],
+            [declarationId, path.elements()[1].nodeId()],
+            [path.elements()[1].nodeId()],
+            [path.elements()[2].nodeId()],
+            [path.elements()[3].nodeId()],
+            [path.elements()[4].nodeId()]
+        ]
+
+        and:
+        def declaration = translated.provenance()[1]
+        declaration.function() == "inspect_chain"
+        declaration.code() == "second = head->next"
+        declaration.location() == translated.provenance()[2].location()
+        declaration.explanation() ==
+            "declaration of local pointer 'second' before ${path.elements()[1].nodeId()}"
+        translated.provenance()*.explanation().findAll {
+            it.startsWith("declaration of local pointer")
+        } == [declaration.explanation()]
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })

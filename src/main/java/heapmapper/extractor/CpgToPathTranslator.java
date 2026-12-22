@@ -5,6 +5,7 @@ import heapmapper.cpg.CpgNode;
 import heapmapper.model.FieldModel;
 import heapmapper.model.PathDocument;
 import heapmapper.model.PathOperation;
+import heapmapper.model.PointerValue;
 import heapmapper.model.StructureModel;
 
 import java.util.ArrayList;
@@ -39,6 +40,13 @@ public final class CpgToPathTranslator {
         var operations = new ArrayList<PathOperation>(path.elements().size());
         var provenance = new ArrayList<OperationProvenance>(path.elements().size());
         for (CpgPathElement element : path.elements()) {
+            for (CpgNode.Symbol local : context.declarationsBefore()
+                    .getOrDefault(element.nodeId(), List.of())) {
+                int declarationIndex = operations.size();
+                operations.add(new PathOperation.Declare(
+                        local.name(), new PointerValue.UninitializedPtr()));
+                provenance.add(toDeclarationProvenance(declarationIndex, element, local));
+            }
             PathOperation operation = translateElement(element, context);
             int index = operations.size();
             operations.add(operation);
@@ -62,6 +70,7 @@ public final class CpgToPathTranslator {
         var declarations = new HashMap<String, String>();
         var definitions = new LinkedHashMap<String, List<CpgPathElement>>();
         var elementsById = new LinkedHashMap<String, CpgPathElement>();
+        var firstMentions = new LinkedHashMap<String, FirstMention>();
 
         for (CpgPathElement element : path.elements()) {
             if (elementsById.putIfAbsent(element.nodeId(), element) != null) {
@@ -87,18 +96,13 @@ public final class CpgToPathTranslator {
                             "declaration " + symbol.declarationId()
                                     + " has multiple symbol identities");
                 }
+                firstMentions.putIfAbsent(symbol.id(), new FirstMention(element, symbol,
+                        element.definitions().contains(symbol)
+                                && !element.uses().contains(symbol)));
             }
             for (CpgNode.Symbol definition : element.definitions()) {
                 definitions.computeIfAbsent(definition.id(), ignored -> new ArrayList<>())
                         .add(element);
-            }
-        }
-
-        for (Map.Entry<String, List<CpgPathElement>> entry : definitions.entrySet()) {
-            if (entry.getValue().size() > 1) {
-                throw unsupported(Reason.AMBIGUOUS_SYMBOL_DEFINITION,
-                        entry.getValue().get(1),
-                        "symbol " + entry.getKey() + " is redefined on the selected path");
             }
         }
 
@@ -130,7 +134,33 @@ public final class CpgToPathTranslator {
                 Map.copyOf(elementsById),
                 entryPointer,
                 entryPointer.typeId(),
+                localDeclarations(firstMentions, definitions, entryPointer),
                 path);
+    }
+
+    private static Map<String, List<CpgNode.Symbol>> localDeclarations(
+            Map<String, FirstMention> firstMentions,
+            Map<String, List<CpgPathElement>> definitions,
+            CpgNode.Symbol entryPointer) {
+        var declarations = new LinkedHashMap<String, List<CpgNode.Symbol>>();
+        for (FirstMention mention : firstMentions.values()) {
+            CpgNode.Symbol symbol = mention.symbol();
+            if (symbol.id().equals(entryPointer.id())
+                    || symbol.pointerDepth() == 0
+                    || !definitions.containsKey(symbol.id())) {
+                continue;
+            }
+            if (!mention.definition()) {
+                throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, mention.element(),
+                        "pointer " + symbol.id() + " is used before its first definition,"
+                                + " so its declaration state is undetermined");
+            }
+            declarations.computeIfAbsent(mention.element().nodeId(), ignored -> new ArrayList<>())
+                    .add(symbol);
+        }
+        var copy = new LinkedHashMap<String, List<CpgNode.Symbol>>();
+        declarations.forEach((key, value) -> copy.put(key, List.copyOf(value)));
+        return Map.copyOf(copy);
     }
 
     private static void validatePath(ExtractedCpgPath path, Context context) {
@@ -414,10 +444,10 @@ public final class CpgToPathTranslator {
             List<CpgPathElement> definitions = context.definitions().getOrDefault(
                     use.id(), List.of());
             if (definitions.isEmpty()) continue;
-            CpgPathElement definition = definitions.getFirst();
-            if (!seen.contains(definition.nodeId())) {
-                throw unsupported(Reason.INCONSISTENT_PATH_DATA, element,
-                        "symbol is used before its definition: " + use.id());
+            CpgPathElement definition = reachingDefinition(definitions, seen);
+            if (definition == null) {
+                throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, element,
+                        "pointer " + use.id() + " is used before its first definition");
             }
             if (!element.dataDependencyIds().contains(definition.nodeId())) {
                 throw unsupported(Reason.INCONSISTENT_PATH_DATA, element,
@@ -438,6 +468,15 @@ public final class CpgToPathTranslator {
                         "predicate depends on a runtime heap mutation");
             }
         }
+    }
+
+    private static CpgPathElement reachingDefinition(
+            List<CpgPathElement> definitions, Set<String> seen) {
+        CpgPathElement reaching = null;
+        for (CpgPathElement candidate : definitions) {
+            if (seen.contains(candidate.nodeId())) reaching = candidate;
+        }
+        return reaching;
     }
 
     private static void validateFieldDependencies(
@@ -516,7 +555,9 @@ public final class CpgToPathTranslator {
 
         boolean hasInteger = binary.left() instanceof CpgExpression.IntegerLiteral
                 || binary.right() instanceof CpgExpression.IntegerLiteral;
-        if (hasInteger) {
+        boolean pointerComparison = isPointerTerm(binary.left(), context)
+                || isPointerTerm(binary.right(), context);
+        if (hasInteger && !pointerComparison) {
             return translateNumericPredicate(binary, operator, context, element);
         }
         String left = renderPointerTerm(binary.left(), context, element);
@@ -768,12 +809,38 @@ public final class CpgToPathTranslator {
             case CpgExpression.NullLiteral ignored -> "NULL";
             case CpgExpression.FieldRef field ->
                     renderField(field, context, element, FieldModel.Kind.POINTER);
-            case CpgExpression.IntegerLiteral ignored -> throw unsupported(
-                    Reason.UNSUPPORTED_POINTER_OPERATION, element,
-                    "integer literal cannot be used as a pointer");
+            case CpgExpression.IntegerLiteral literal -> {
+                if (literal.value() != 0) {
+                    throw unsupported(Reason.UNSUPPORTED_POINTER_OPERATION, element,
+                            "integer literal " + literal.value()
+                                    + " cannot be used as a pointer");
+                }
+                yield "NULL";
+            }
             case CpgExpression.Binary ignored -> throw unsupported(
                     Reason.UNSUPPORTED_EXPRESSION, element,
                     "nested pointer expression is unsupported");
+        };
+    }
+
+    private static boolean isPointerTerm(CpgExpression expression, Context context) {
+        return switch (expression) {
+            case CpgExpression.SymbolRef(var symbolId) -> {
+                CpgNode.Symbol symbol = context.symbols().get(symbolId);
+                yield symbol != null && symbol.pointerDepth() > 0;
+            }
+            case CpgExpression.FieldRef field -> {
+                FieldModel declared;
+                try {
+                    declared = context.structure().requireField(field.fieldName());
+                } catch (IllegalArgumentException ignored) {
+                    yield false;
+                }
+                yield declared.kind() == FieldModel.Kind.POINTER;
+            }
+            case CpgExpression.NullLiteral ignored -> true;
+            case CpgExpression.IntegerLiteral ignored -> false;
+            case CpgExpression.Binary ignored -> false;
         };
     }
 
@@ -883,6 +950,24 @@ public final class CpgToPathTranslator {
                 explanation(element, operation));
     }
 
+    private static OperationProvenance toDeclarationProvenance(
+            int index,
+            CpgPathElement element,
+            CpgNode.Symbol symbol) {
+        CpgPathProvenance source = element.provenance();
+        var nodeIds = new ArrayList<String>(source.cpgNodeIds().size() + 1);
+        nodeIds.add(symbol.declarationId());
+        nodeIds.addAll(source.cpgNodeIds());
+        return new OperationProvenance(
+                index,
+                OperationPhase.RUNTIME_PATH_OPERATION,
+                source.location(),
+                source.function(),
+                nodeIds,
+                source.diagnosticCode(),
+                declarationExplanation(element, symbol.name()));
+    }
+
     private static OperationPhase phase(CpgPathElement element, Context context) {
         return switch (element.category()) {
             case PATH_CONDITION -> element.uses().stream()
@@ -921,9 +1006,14 @@ public final class CpgToPathTranslator {
             case PathOperation.Deref ignored -> element.kind() == CpgPathElement.Kind.TARGET
                     ? "selected CPG target " + element.nodeId()
                     : "runtime CPG field read " + element.nodeId();
-            case PathOperation.Declare ignored ->
-                    "runtime CPG declaration " + element.nodeId();
+            case PathOperation.Declare declaration ->
+                    declarationExplanation(element, declaration.var());
         };
+    }
+
+    private static String declarationExplanation(CpgPathElement element, String variable) {
+        return "declaration of local pointer '" + variable + "' before "
+                + element.nodeId();
     }
 
     private static void requireIdentifier(CpgNode.Symbol symbol, CpgPathElement element) {
@@ -969,7 +1059,11 @@ public final class CpgToPathTranslator {
             Map<String, CpgPathElement> elementsById,
             CpgNode.Symbol entryPointer,
             String rootTypeId,
+            Map<String, List<CpgNode.Symbol>> declarationsBefore,
             ExtractedCpgPath path) {}
+
+    private record FirstMention(
+            CpgPathElement element, CpgNode.Symbol symbol, boolean definition) {}
 
     private record AliasNode(String symbolId, String fieldName) {
         private static AliasNode symbol(String symbolId) {

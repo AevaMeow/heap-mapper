@@ -7,6 +7,7 @@ import heapmapper.cpg.TargetPoint
 import heapmapper.mapper.AddressMapper
 import heapmapper.model.FieldModel
 import heapmapper.model.PathOperation
+import heapmapper.model.PointerValue
 import heapmapper.model.ResultStatus
 import heapmapper.model.StructureModel
 import spock.lang.Specification
@@ -24,6 +25,7 @@ class CpgToPathTranslatorSpec extends Specification {
     private static final CpgNode.Symbol HEAD = symbol("head", "parameter:head", 1)
     private static final CpgNode.Symbol SECOND = symbol("second", "node:second", 1)
     private static final CpgNode.Symbol THIRD = symbol("third", "node:third", 1)
+    private static final def UNINITIALIZED = new PointerValue.UninitializedPtr()
 
     @Unroll
     def "normalizes pointer predicate #operator with #polarity branch to #expected"() {
@@ -159,13 +161,248 @@ class CpgToPathTranslatorSpec extends Specification {
         then:
         translated.document().entryPointer() == "head"
         translated.document().operations() == [
+            new PathOperation.Declare("second", UNINITIALIZED),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Deref("second.value")
         ]
         translated.provenance()*.phase() == [
             OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
             OperationPhase.TARGET_OPERATION
         ]
+    }
+
+    def "describes the declaration of a local pointer and never declares the entry pointer"() {
+        given:
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [])
+
+        when:
+        def translated = translate([assignment, target])
+
+        then:
+        def declaration = translated.provenance()[0]
+        declaration.operationIndex() == 0
+        declaration.phase() == OperationPhase.RUNTIME_PATH_OPERATION
+        declaration.location() == translated.provenance()[1].location()
+        declaration.function() == "inspect"
+        declaration.cpgNodeIds() == [SECOND.declarationId(), assignment.nodeId()]
+        declaration.explanation() ==
+            "declaration of local pointer 'second' before ${assignment.nodeId()}"
+        translated.provenance()[1].cpgNodeIds() == [assignment.nodeId()]
+        translated.provenance()*.operationIndex() == [0, 1, 2]
+        translated.document().operations().findAll {
+            it instanceof PathOperation.Declare
+        }*.var() == ["second"]
+    }
+
+    def "translates sequential definitions of one local pointer"() {
+        given:
+        def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])
+        def second = pointerAssignment("second", 11, SECOND, field(HEAD, "next"),
+            [HEAD], [])
+        def guard = predicate("guard", 12,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        guard = new CpgPathElement(
+            guard.nodeId(), guard.kind(), guard.category(), guard.expression(), guard.call(),
+            guard.definitions(), guard.uses(), guard.fieldAccesses(), guard.branchPolarity(),
+            [second.nodeId()], guard.controllingPredicateIds(), guard.provenance())
+        def target = target("target", 13, field(SECOND, "value"), [SECOND],
+            [second.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([first, second, guard, target])
+        def mapping = new AddressMapper("head", "inspect", structure())
+            .processPath(translated.document().operations())
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Constraint("second != NULL"),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()*.location()*.line() == [10, 10, 11, 12, 13]
+        mapping.status() == ResultStatus.SAFE
+        mapping.env() == [head: 1, second: 2]
+        mapping.object(1).pointerFields() == [next: new PointerValue.KnownPtr(2)]
+    }
+
+    def "declares each local pointer once before its own first definition"() {
+        given:
+        def first = pointerAssignment("first", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def second = pointerAssignment("second", 11, THIRD, field(SECOND, "next"), [SECOND],
+            [first.nodeId()])
+        def target = target("target", 12, field(THIRD, "value"), [THIRD],
+            [second.nodeId()], [])
+
+        when:
+        def translated = translate([first, second, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Declare("third", UNINITIALIZED),
+            new PathOperation.Assign("third", "second.next"),
+            new PathOperation.Deref("third.value")
+        ]
+    }
+
+    def "rejects a use that depends on an obsolete definition"() {
+        given:
+        def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])
+        def second = pointerAssignment("second", 11, SECOND, field(HEAD, "next"),
+            [HEAD], [])
+        def target = target("target", 12, field(SECOND, "value"), [SECOND],
+            [first.nodeId()], [])
+
+        when:
+        translate([first, second, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.INCONSISTENT_PATH_DATA
+        error.message.contains("missing data dependency for symbol ${SECOND.id()}")
+    }
+
+    def "rejects a local pointer used before its first definition"() {
+        given:
+        def use = predicate("use", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        def definition = pointerAssignment("assign", 11, SECOND, field(HEAD, "next"),
+            [HEAD], [])
+        def target = target("target", 12, field(HEAD, "value"), [HEAD], [], [use.nodeId()])
+
+        when:
+        translate([use, definition, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.nodeId() == use.nodeId()
+        error.message.contains("used before its first definition")
+    }
+
+    def "rejects a local pointer read by its own first definition"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def selfAssignment = pointerAssignment("self", 10, SECOND, field(SECOND, "next"),
+            [SECOND], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [selfAssignment.nodeId()], [guard.nodeId()])
+
+        when:
+        translate([guard, selfAssignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.nodeId() == selfAssignment.nodeId()
+    }
+
+    @Unroll
+    def "translates #source assigned to a local pointer as #expected"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def assignment = pointerAssignment("assign", 10, SECOND, source, [], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, assignment, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Assign("second", expected),
+            new PathOperation.Deref("second.value")
+        ]
+
+        where:
+        source                              | expected
+        new CpgExpression.NullLiteral()     | "NULL"
+        new CpgExpression.IntegerLiteral(0) | "NULL"
+    }
+
+    def "rejects a non-zero integer literal assigned to a pointer"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def assignment = pointerAssignment("assign", 10, SECOND,
+            new CpgExpression.IntegerLiteral(1), [], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        translate([guard, assignment, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_POINTER_OPERATION
+        error.message.contains("integer literal 1 cannot be used as a pointer")
+    }
+
+    @Unroll
+    def "normalizes a comparison of #description with integer zero to #expected"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(operator, term, new CpgExpression.IntegerLiteral(0)), polarity, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, target])
+
+        then:
+        translated.document().operations()[0] == new PathOperation.Constraint(expected)
+
+        where:
+        description         | term                 | operator                                | polarity | expected
+        "the entry pointer" | ref(HEAD)            | CpgExpression.BinaryOperator.EQUALS     | TRUE     | "head == NULL"
+        "the entry pointer" | ref(HEAD)            | CpgExpression.BinaryOperator.NOT_EQUALS | FALSE    | "head == NULL"
+        "the entry pointer" | ref(HEAD)            | CpgExpression.BinaryOperator.NOT_EQUALS | TRUE     | "head != NULL"
+        "a pointer field"   | field(HEAD, "next")  | CpgExpression.BinaryOperator.EQUALS     | FALSE    | "head.next != NULL"
+        "an integer field"  | field(HEAD, "value") | CpgExpression.BinaryOperator.EQUALS     | TRUE     | "head.value == 0"
+        "an integer field"  | field(HEAD, "value") | CpgExpression.BinaryOperator.NOT_EQUALS | FALSE    | "head.value == 0"
+    }
+
+    def "normalizes integer zero on the left side of a pointer comparison"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                new CpgExpression.IntegerLiteral(0), ref(HEAD)), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, target])
+
+        then:
+        translated.document().operations()[0] == new PathOperation.Constraint("NULL != head")
+    }
+
+    def "rejects a comparison of a pointer with a non-zero integer literal"() {
+        given:
+        def guard = predicate("guard", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(HEAD), new CpgExpression.IntegerLiteral(1)), TRUE, [HEAD])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [guard.nodeId()])
+
+        when:
+        translate([guard, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_POINTER_OPERATION
     }
 
     def "marks a predicate on a target-local alias as runtime"() {
@@ -185,8 +422,8 @@ class CpgToPathTranslatorSpec extends Specification {
         def translated = translate([assignment, guard, target])
 
         then:
-        translated.document().operations()[1] == new PathOperation.Constraint("second != NULL")
-        translated.provenance()[1].phase() == OperationPhase.RUNTIME_PATH_OPERATION
+        translated.document().operations()[2] == new PathOperation.Constraint("second != NULL")
+        translated.provenance()[2].phase() == OperationPhase.RUNTIME_PATH_OPERATION
     }
 
     def "translates a standalone one-level field read as dereference"() {
@@ -246,22 +483,6 @@ class CpgToPathTranslatorSpec extends Specification {
         then:
         def error = thrown(UnsupportedCpgTranslationException)
         error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
-    }
-
-    def "rejects repeated pointer definition"() {
-        given:
-        def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])
-        def second = pointerAssignment("second", 11, SECOND, field(HEAD, "next"),
-            [HEAD], [])
-        def target = target("target", 12, field(SECOND, "value"), [SECOND],
-            [second.nodeId()], [])
-
-        when:
-        translate([first, second, target])
-
-        then:
-        def error = thrown(UnsupportedCpgTranslationException)
-        error.reason() == Reason.AMBIGUOUS_SYMBOL_DEFINITION
     }
 
     def "rejects missing reaching definition dependency"() {
@@ -526,6 +747,7 @@ class CpgToPathTranslatorSpec extends Specification {
         then:
         translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", UNINITIALIZED),
             new PathOperation.Assign("second", "head"),
             new PathOperation.Deref("second.value"),
             new PathOperation.Free("second")

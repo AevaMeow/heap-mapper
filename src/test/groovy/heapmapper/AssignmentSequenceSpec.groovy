@@ -139,7 +139,21 @@ class AssignmentSequenceSpec extends Specification {
         first.objects() == second.objects()
     }
 
+    def "sequential assignments replace the declared state of a local pointer"() {
+        when:
+        def result = new AddressMapper().processPath([
+                dec("x"), asgn("x", "p.next"), asgn("x", "p"), der("x.key")])
+
+        then:
+        result.status() == ResultStatus.SAFE
+        result.variables() == [p: KNOWN_1, x: KNOWN_1]
+        result.object(1).pointerFields()["next"] == KNOWN_2
+    }
+
     private static PathOperation con(String expr) { new PathOperation.Constraint(expr) }
+    private static PathOperation dec(String variable) {
+        new PathOperation.Declare(variable, new PointerValue.UninitializedPtr())
+    }
     private static PathOperation asgn(String lhs, String rhs) { new PathOperation.Assign(lhs, rhs) }
     private static PathOperation fre(String variable) { new PathOperation.Free(variable) }
     private static PathOperation der(String expr) { new PathOperation.Deref(expr) }
