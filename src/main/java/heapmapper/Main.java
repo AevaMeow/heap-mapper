@@ -27,6 +27,9 @@ public final class Main {
     }
 
     static int run(String[] args) {
+        if (args.length > 0 && "validate-graph".equals(args[0])) {
+            return ValidateGraphCommand.run(Arrays.copyOfRange(args, 1, args.length));
+        }
         if (args.length > 0 && "analyze-source".equals(args[0])) {
             return AnalyzeSourceCommand.run(Arrays.copyOfRange(args, 1, args.length));
         }
@@ -145,6 +148,7 @@ public final class Main {
         System.err.println(
                 "       heap-mapper analyze-source <source.c|source.cc|source.cpp|source.cxx> "
                         + "[--joern-cli <directory>] [--execute] [--output-dir <directory>]");
+        System.err.println("       " + ValidateGraphCommand.USAGE);
     }
 
     private static Path defaultExecutable(Path source) {
