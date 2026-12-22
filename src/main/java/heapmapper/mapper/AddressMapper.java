@@ -1,5 +1,6 @@
 package heapmapper.mapper;
 
+import heapmapper.extractor.OperationPhase;
 import heapmapper.model.*;
 
 import java.util.*;
@@ -24,6 +25,7 @@ public final class AddressMapper {
     private final Map<Integer, MemoryObject> objects = new LinkedHashMap<>();
     private final Map<Integer, MemoryObject> entryObjects = new LinkedHashMap<>();
     private final Set<Integer> provisionalAddresses = new LinkedHashSet<>();
+    private final Set<String> runtimeStores = new HashSet<>();
     private final List<String> constraints = new ArrayList<>();
 
     private final Set<String> declaredVariables = new LinkedHashSet<>();
@@ -54,9 +56,19 @@ public final class AddressMapper {
     }
 
     public MappingResult processPath(List<PathOperation> operations) {
+        return processPath(operations, null);
+    }
+
+    public MappingResult processPath(
+            List<PathOperation> operations, List<OperationPhase> phases) {
+        if (phases != null && phases.size() != operations.size()) {
+            throw new IllegalArgumentException("operation phases must describe every operation");
+        }
         for (int index = 0; index < operations.size(); index++) {
+            boolean executed = phases != null
+                    && phases.get(index) != OperationPhase.INITIAL_STATE_CONSTRAINT;
             try {
-                evalOperation(operations.get(index));
+                evalOperation(operations.get(index), executed);
             } catch (InfeasiblePathException infeasible) {
                 throw infeasible.atOperation(index);
             } catch (UnsupportedMergeException unsupported) {
@@ -72,10 +84,10 @@ public final class AddressMapper {
         return buildResult();
     }
 
-    private void evalOperation(PathOperation op) {
+    private void evalOperation(PathOperation op, boolean executed) {
         switch (op) {
             case PathOperation.Constraint(var expr) -> applyConstraint(expr);
-            case PathOperation.Assign(var lhs, var rhs) -> assign(lhs, rhs);
+            case PathOperation.Assign(var lhs, var rhs) -> assign(lhs, rhs, executed);
             case PathOperation.Malloc(var v) -> defineVariable(
                     v, new PointerValue.KnownPtr(newAddress(false)));
             case PathOperation.Free(var v) -> free(v);
@@ -130,7 +142,7 @@ public final class AddressMapper {
         }
     }
 
-    private void assign(String lhsExpr, String rhsExpr) {
+    private void assign(String lhsExpr, String rhsExpr, boolean executed) {
         Term lhs = parseTerm(normalizeExpr(lhsExpr));
         Term rhs = parseTerm(normalizeExpr(rhsExpr));
         switch (lhs) {
@@ -142,11 +154,42 @@ public final class AddressMapper {
                 }
                 defineVariable(name, value);
             }
-            case Term.FieldTerm(var base, var field) -> writePointerField(
-                    base, field, requireInitialized(readPointer(rhs, false), rhsExpr));
+            case Term.FieldTerm(var base, var field) -> storeField(base, field, rhs, executed);
             default -> throw new IllegalArgumentException(
                     "left side of assignment must be variable or pointer field: " + lhsExpr);
         }
+    }
+
+    private void storeField(String base, String field, Term rhs, boolean executed) {
+        if (structure.requireField(field).kind() == FieldModel.Kind.INT) {
+            if (!executed) {
+                throw new IllegalArgumentException(
+                        "integer field store is supported only as a runtime operation: "
+                                + base + "." + field);
+            }
+            int value = switch (rhs) {
+                case Term.IntTerm(var literal) -> literal;
+                case Term.FieldTerm(var sourceBase, var sourceField) -> {
+                    structure.requireIntegerField(sourceField);
+                    int sourceAddress = ensureVariableNonNull(sourceBase);
+                    Integer source = requireLive(sourceAddress, sourceBase)
+                            .scalarFields().get(sourceField);
+                    if (source == null) {
+                        throw new IllegalArgumentException(
+                                "integer field copy requires a known source value: "
+                                        + sourceBase + "." + sourceField);
+                    }
+                    yield source;
+                }
+                default -> throw new IllegalArgumentException(
+                        "integer field store requires an integer value: " + base + "." + field);
+            };
+            storeScalarField(base, field, value);
+            return;
+        }
+        structure.requirePointerField(field);
+        writePointerField(base, field,
+                requireInitialized(readPointer(rhs, false), formatTerm(rhs)), executed);
     }
 
     private void free(String variable) {
@@ -196,9 +239,11 @@ public final class AddressMapper {
         }
         objects.put(addr, object.withScalarField(ft.field(), it.value()));
         provisionalAddresses.remove(addr);
-        MemoryObject entry = entryObjects.get(addr);
-        if (entry != null && !entry.scalarFields().containsKey(ft.field())) {
-            entryObjects.put(addr, entry.withScalarField(ft.field(), it.value()));
+        if (!runtimeStores.contains(addr + "." + ft.field())) {
+            MemoryObject entry = entryObjects.get(addr);
+            if (entry != null && !entry.scalarFields().containsKey(ft.field())) {
+                entryObjects.put(addr, entry.withScalarField(ft.field(), it.value()));
+            }
         }
     }
 
@@ -376,7 +421,7 @@ public final class AddressMapper {
                 if (existing != null) yield existing;
                 if (!createMissingField) yield new PointerValue.UnknownPtr();
                 yield storePointerField(baseAddr, baseObject, field,
-                        new PointerValue.KnownPtr(newAddress(true)));
+                        new PointerValue.KnownPtr(newAddress(true)), false);
             }
             case Term.IntTerm(var v) ->
                 throw new IllegalArgumentException("integer term cannot be used as a pointer");
@@ -411,30 +456,50 @@ public final class AddressMapper {
     }
 
     private void writePointerField(String base, String field, PointerValue value) {
+        writePointerField(base, field, value, false);
+    }
+
+    private void writePointerField(
+            String base, String field, PointerValue value, boolean executed) {
         structure.requirePointerField(field);
         PointerValue resolved = (value instanceof PointerValue.UnknownPtr)
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         int baseAddr = ensureVariableNonNull(base);
         MemoryObject baseObject = requireLive(baseAddr, base);
-        PointerValue existing = baseObject.pointerFields().get(field);
-        if (existing != null
-                && !(existing instanceof PointerValue.UnknownPtr)
-                && !existing.equals(resolved)) {
-            throw new InfeasiblePathException(base + "." + field + " has conflicting pointer values");
+        if (!executed) {
+            PointerValue existing = baseObject.pointerFields().get(field);
+            if (existing != null
+                    && !(existing instanceof PointerValue.UnknownPtr)
+                    && !existing.equals(resolved)) {
+                throw new InfeasiblePathException(base + "." + field + " has conflicting pointer values");
+            }
         }
-        storePointerField(baseAddr, baseObject, field, resolved);
+        storePointerField(baseAddr, baseObject, field, resolved, executed);
+    }
+
+    private void storeScalarField(String base, String field, int value) {
+        int baseAddr = ensureVariableNonNull(base);
+        MemoryObject baseObject = requireLive(baseAddr, base);
+        objects.put(baseAddr, baseObject.withScalarField(field, value));
+        provisionalAddresses.remove(baseAddr);
+        runtimeStores.add(baseAddr + "." + field);
     }
 
     private PointerValue storePointerField(
-            int baseAddress, MemoryObject base, String field, PointerValue value) {
+            int baseAddress, MemoryObject base, String field, PointerValue value, boolean executed) {
         objects.put(baseAddress, base.withPointerField(field, value));
         provisionalAddresses.remove(baseAddress);
         if (value instanceof PointerValue.KnownPtr known) {
             provisionalAddresses.remove(known.address());
         }
-        MemoryObject entry = entryObjects.get(baseAddress);
-        if (entry != null && !entry.pointerFields().containsKey(field)) {
-            entryObjects.put(baseAddress, entry.withPointerField(field, value));
+        String key = baseAddress + "." + field;
+        if (executed) {
+            runtimeStores.add(key);
+        } else if (!runtimeStores.contains(key)) {
+            MemoryObject entry = entryObjects.get(baseAddress);
+            if (entry != null && !entry.pointerFields().containsKey(field)) {
+                entryObjects.put(baseAddress, entry.withPointerField(field, value));
+            }
         }
         return value;
     }

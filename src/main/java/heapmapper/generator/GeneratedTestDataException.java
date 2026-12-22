@@ -5,7 +5,6 @@ import heapmapper.extractor.OperationProvenance;
 public final class GeneratedTestDataException extends RuntimeException {
 
     public enum Reason {
-        RUNTIME_FIELD_STORE_UNSUPPORTED,
         RUNTIME_ALLOCATION_UNSUPPORTED,
         RUNTIME_ROOT_REASSIGNMENT_UNSUPPORTED,
         BACKEND_ALIAS_REFINEMENT_UNSUPPORTED,

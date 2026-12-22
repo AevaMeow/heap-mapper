@@ -137,6 +137,7 @@ public final class GeneratedTestDataValidator {
         var variables = new LinkedHashMap<String, GeneratedTestData.PointerValue>();
         variables.put(data.rootVariable(), data.root());
         var freed = new HashSet<String>();
+        var stores = new FieldStores();
         ReplayViolation observed = null;
 
         for (int index = 0; index < path.document().operations().size(); index++) {
@@ -144,16 +145,17 @@ public final class GeneratedTestDataValidator {
             try {
                 switch (operation) {
                     case PathOperation.Constraint(var expression) -> evaluateConstraint(
-                            expression, variables, freed, objects, data, path, index);
+                            expression, variables, freed, objects, stores, data, path, index);
                     case PathOperation.Assign(var lhs, var rhs) -> {
-                        if (!NAME.matcher(lhs).matches()) {
-                            throw unsupported(Reason.RUNTIME_FIELD_STORE_UNSUPPORTED,
-                                    "validator cannot replay a runtime field store", path, index);
+                        if (NAME.matcher(lhs).matches()) {
+                            GeneratedTestData.PointerValue value = evaluatePointer(
+                                    parseTerm(rhs), true, variables, freed, objects, stores,
+                                    data, path, index);
+                            variables.put(lhs, value);
+                        } else {
+                            storeField(lhs, rhs, variables, freed, objects, stores, data,
+                                    path, index);
                         }
-                        GeneratedTestData.PointerValue value = evaluatePointer(
-                                parseTerm(rhs), true, variables, freed, objects,
-                                data, path, index);
-                        variables.put(lhs, value);
                     }
                     case PathOperation.Free(var variable) -> free(
                             variable, variables, freed, path, index);
@@ -213,11 +215,58 @@ public final class GeneratedTestDataValidator {
         }
     }
 
+    private static void storeField(
+            String lhs,
+            String rhs,
+            Map<String, GeneratedTestData.PointerValue> variables,
+            Set<String> freed,
+            Map<String, GeneratedTestData.HeapObject> objects,
+            FieldStores stores,
+            GeneratedTestData data,
+            ExtractedPath path,
+            int index) {
+        var destination = FIELD.matcher(normalize(lhs));
+        if (!destination.matches()) {
+            throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                    "unsupported assignment destination " + lhs, path, index);
+        }
+        String field = destination.group("field");
+        Term source = parseTerm(rhs);
+        if (data.structure().requireField(field).kind() == FieldModel.Kind.INT) {
+            int value;
+            if (source instanceof IntTerm literal) {
+                value = literal.value;
+            } else if (source instanceof FieldTerm origin) {
+                data.structure().requireIntegerField(origin.field);
+                GeneratedTestData.ScalarValue copied = evaluateScalar(
+                        origin, variables, freed, objects, stores, data, path, index);
+                if (copied.origin() != BACKEND_WITNESS) {
+                    throw invalid(Reason.MISSING_REQUIRED_SCALAR_VALUE,
+                            "integer field copy requires a backend witness value", path, index);
+                }
+                value = copied.value();
+            } else {
+                throw unsupported(Reason.UNSUPPORTED_CONSTRAINT,
+                        "integer field store requires an integer value", path, index);
+            }
+            stores.storeScalar(requireLiveObject(destination.group("base"), variables, freed,
+                    objects, path, index), field,
+                    new GeneratedTestData.ScalarValue(value, BACKEND_WITNESS));
+            return;
+        }
+        data.structure().requirePointerField(field);
+        GeneratedTestData.PointerValue pointer = evaluatePointer(
+                source, true, variables, freed, objects, stores, data, path, index);
+        stores.storePointer(requireLiveObject(destination.group("base"), variables, freed,
+                objects, path, index), field, pointer);
+    }
+
     private static void evaluateConstraint(
             String expression,
             Map<String, GeneratedTestData.PointerValue> variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
+            FieldStores stores,
             GeneratedTestData data,
             ExtractedPath path,
             int index) {
@@ -245,7 +294,7 @@ public final class GeneratedTestDataValidator {
                         "numeric constraint requires one field and one integer", path, index);
             }
             GeneratedTestData.ScalarValue actual = evaluateScalar(
-                    field, variables, freed, objects, data, path, index);
+                    field, variables, freed, objects, stores, data, path, index);
             if (actual.origin() != BACKEND_WITNESS) {
                 throw invalid(Reason.MISSING_REQUIRED_SCALAR_VALUE,
                         "required scalar field has no backend witness value", path, index);
@@ -258,9 +307,9 @@ public final class GeneratedTestDataValidator {
         }
 
         GeneratedTestData.PointerValue leftValue = evaluatePointer(
-                left, true, variables, freed, objects, data, path, index);
+                left, true, variables, freed, objects, stores, data, path, index);
         GeneratedTestData.PointerValue rightValue = evaluatePointer(
-                right, true, variables, freed, objects, data, path, index);
+                right, true, variables, freed, objects, stores, data, path, index);
         boolean equal = samePointer(leftValue, rightValue);
         if (("==".equals(operator) && !equal) || ("!=".equals(operator) && equal)) {
             throw invalid(Reason.CONSTRAINT_VALIDATION_FAILED,
@@ -274,6 +323,7 @@ public final class GeneratedTestDataValidator {
             Map<String, GeneratedTestData.PointerValue> variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
+            FieldStores stores,
             GeneratedTestData data,
             ExtractedPath path,
             int index) {
@@ -285,7 +335,7 @@ public final class GeneratedTestDataValidator {
                 data.structure().requirePointerField(field);
                 GeneratedTestData.HeapObject object = requireLiveObject(
                         base, variables, freed, objects, path, index);
-                GeneratedTestData.PointerValue value = object.pointerFields().get(field);
+                GeneratedTestData.PointerValue value = stores.pointer(object, field);
                 if (required && value.origin() != BACKEND_WITNESS) {
                     throw invalid(Reason.MISSING_POINTER_RELATION,
                             "required pointer field has no backend witness relation: "
@@ -303,13 +353,14 @@ public final class GeneratedTestDataValidator {
             Map<String, GeneratedTestData.PointerValue> variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
+            FieldStores stores,
             GeneratedTestData data,
             ExtractedPath path,
             int index) {
         data.structure().requireIntegerField(term.field);
         GeneratedTestData.HeapObject object = requireLiveObject(
                 term.base, variables, freed, objects, path, index);
-        return object.scalarFields().get(term.field);
+        return stores.scalar(object, term.field);
     }
 
     private static GeneratedTestData.HeapObject requireLiveObject(
@@ -524,6 +575,37 @@ public final class GeneratedTestDataValidator {
     private record VarTerm(String name) implements Term {}
 
     private record FieldTerm(String base, String field) implements Term {}
+
+    private static final class FieldStores {
+        private final Map<String, Map<String, GeneratedTestData.PointerValue>> pointers =
+                new HashMap<>();
+        private final Map<String, Map<String, GeneratedTestData.ScalarValue>> scalars =
+                new HashMap<>();
+
+        private GeneratedTestData.PointerValue pointer(
+                GeneratedTestData.HeapObject object, String field) {
+            return pointers.getOrDefault(object.id(), Map.of()).getOrDefault(
+                    field, object.pointerFields().get(field));
+        }
+
+        private GeneratedTestData.ScalarValue scalar(
+                GeneratedTestData.HeapObject object, String field) {
+            return scalars.getOrDefault(object.id(), Map.of()).getOrDefault(
+                    field, object.scalarFields().get(field));
+        }
+
+        private void storePointer(
+                GeneratedTestData.HeapObject object, String field,
+                GeneratedTestData.PointerValue value) {
+            pointers.computeIfAbsent(object.id(), ignored -> new HashMap<>()).put(field, value);
+        }
+
+        private void storeScalar(
+                GeneratedTestData.HeapObject object, String field,
+                GeneratedTestData.ScalarValue value) {
+            scalars.computeIfAbsent(object.id(), ignored -> new HashMap<>()).put(field, value);
+        }
+    }
 
     private static final class ReplayViolation extends RuntimeException {
         private final ViolationKind kind;

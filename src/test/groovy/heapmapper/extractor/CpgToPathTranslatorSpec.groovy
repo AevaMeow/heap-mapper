@@ -438,7 +438,7 @@ class CpgToPathTranslatorSpec extends Specification {
         ]
     }
 
-    def "rejects pointer field store until runtime heap mutations are phase-aware"() {
+    def "translates a pointer field store as a runtime assignment"() {
         given:
         def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
         def store = fieldWrite("store", 11, field(HEAD, "next"), ref(SECOND),
@@ -446,25 +446,130 @@ class CpgToPathTranslatorSpec extends Specification {
         def target = target("target", 12, field(HEAD, "next"), [HEAD], [store.nodeId()], [])
 
         when:
-        translate([alias, store, target])
+        def translated = translate([alias, store, target])
 
         then:
-        def error = thrown(UnsupportedCpgTranslationException)
-        error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+        translated.document().operations() == [
+            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Assign("head.next", "second"),
+            new PathOperation.Deref("head.next")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance()[2].explanation() == "runtime CPG assignment ${store.nodeId()}"
     }
 
-    def "rejects scalar field store instead of weakening it to a constraint"() {
+    @Unroll
+    def "translates a pointer field store of #kind as #expected"() {
+        given:
+        def store = fieldWrite("store", 10, field(HEAD, "next"), source, [HEAD], [])
+        def target = target("target", 11, field(HEAD, "next"), [HEAD], [store.nodeId()], [])
+
+        when:
+        def translated = translate([store, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Assign("head.next", expected),
+            new PathOperation.Deref("head.next")
+        ]
+
+        where:
+        kind   | source                              | expected
+        "NULL" | new CpgExpression.NullLiteral()     | "NULL"
+        "zero" | new CpgExpression.IntegerLiteral(0) | "NULL"
+    }
+
+    def "translates a pointer field store from another field"() {
+        given:
+        def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
+        def store = fieldWrite("store", 11, field(HEAD, "next"), field(SECOND, "next"),
+            [HEAD, SECOND], [alias.nodeId()])
+        def target = target("target", 12, field(HEAD, "next"), [HEAD], [store.nodeId()], [])
+
+        when:
+        def translated = translate([alias, store, target])
+
+        then:
+        translated.document().operations()[-2..-1] == [
+            new PathOperation.Assign("head.next", "second.next"),
+            new PathOperation.Deref("head.next")
+        ]
+    }
+
+    def "translates a scalar field store as a runtime assignment, not as a constraint"() {
         given:
         def store = fieldWrite("store", 10, field(HEAD, "value"),
             new CpgExpression.IntegerLiteral(7), [HEAD], [])
         def target = target("target", 11, field(HEAD, "value"), [HEAD], [store.nodeId()], [])
 
         when:
+        def translated = translate([store, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Assign("head.value", "7"),
+            new PathOperation.Deref("head.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+    }
+
+    def "translates a scalar field copy from another field"() {
+        given:
+        def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
+        def store = fieldWrite("store", 11, field(HEAD, "value"), field(SECOND, "value"),
+            [HEAD, SECOND], [alias.nodeId()])
+        def target = target("target", 12, field(HEAD, "value"), [HEAD], [store.nodeId()], [])
+
+        when:
+        def translated = translate([alias, store, target])
+
+        then:
+        translated.document().operations()[-2..-1] == [
+            new PathOperation.Assign("head.value", "second.value"),
+            new PathOperation.Deref("head.value")
+        ]
+    }
+
+    def "rejects a scalar field store from #description"() {
+        given:
+        def alias = pointerAssignment("alias", 10, SECOND, ref(HEAD), [HEAD], [])
+        def store = fieldWrite("store", 11, field(HEAD, "value"), source, uses, [alias.nodeId()])
+        def target = target("target", 12, field(HEAD, "value"), [HEAD], [store.nodeId()], [])
+
+        when:
+        translate([alias, store, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNSUPPORTED_EXPRESSION
+
+        where:
+        description        | source                  | uses
+        "a pointer field"  | field(SECOND, "next")   | [HEAD, SECOND]
+        "a pointer symbol" | ref(SECOND)             | [HEAD, SECOND]
+    }
+
+    def "rejects a pointer field store from a non-zero integer literal"() {
+        given:
+        def store = fieldWrite("store", 10, field(HEAD, "next"),
+            new CpgExpression.IntegerLiteral(1), [HEAD], [])
+        def target = target("target", 11, field(HEAD, "next"), [HEAD], [store.nodeId()], [])
+
+        when:
         translate([store, target])
 
         then:
         def error = thrown(UnsupportedCpgTranslationException)
-        error.reason() == Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+        error.reason() == Reason.UNSUPPORTED_POINTER_OPERATION
     }
 
     def "rejects scalar assignment"() {
@@ -1002,7 +1107,8 @@ class CpgToPathTranslatorSpec extends Specification {
         element(id, CpgPathElement.Kind.FIELD_WRITE,
             CpgPathElement.Category.RUNTIME_EVENT, line,
             binary(CpgExpression.BinaryOperator.ASSIGN, field, source), null,
-            [], uses, [fieldAccess(field, CpgNode.AccessKind.WRITE)],
+            [], uses, [fieldAccess(field, CpgNode.AccessKind.WRITE)] +
+                fieldAccesses(source, CpgNode.AccessKind.READ),
             UNCONDITIONAL, dependencies, [])
     }
 

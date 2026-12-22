@@ -9,6 +9,7 @@ import heapmapper.model.MappingResult;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
+import heapmapper.model.StructureModel;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -164,22 +165,26 @@ public final class GeneratedTestDataBuilder {
                 case PathOperation.Assign(var lhs, var rhs) -> {
                     String normalized = lhs.strip();
                     if (FIELD.matcher(normalized).matches()) {
-                        throw failure(Reason.RUNTIME_FIELD_STORE_UNSUPPORTED,
-                                "runtime pointer-field store cannot be projected to initial state",
-                                path, index);
+                        if (phase != OperationPhase.RUNTIME_PATH_OPERATION) {
+                            throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
+                                    "field store is supported only as a runtime operation",
+                                    path, index);
+                        }
+                        preflight.store(normalized, normalize(rhs), path.document().structure());
+                    } else {
+                        if (!NAME.matcher(normalized).matches()
+                                || phase != OperationPhase.RUNTIME_PATH_OPERATION) {
+                            throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
+                                    "unsupported pointer assignment phase or destination",
+                                    path, index);
+                        }
+                        if (normalized.equals(path.document().entryPointer())) {
+                            throw failure(Reason.RUNTIME_ROOT_REASSIGNMENT_UNSUPPORTED,
+                                    "runtime reassignment of the entry pointer is unsupported",
+                                    path, index);
+                        }
+                        preflight.assign(normalized, normalize(rhs));
                     }
-                    if (!NAME.matcher(normalized).matches()
-                            || phase != OperationPhase.RUNTIME_PATH_OPERATION) {
-                        throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
-                                "unsupported pointer assignment phase or destination",
-                                path, index);
-                    }
-                    if (normalized.equals(path.document().entryPointer())) {
-                        throw failure(Reason.RUNTIME_ROOT_REASSIGNMENT_UNSUPPORTED,
-                                "runtime reassignment of the entry pointer is unsupported",
-                                path, index);
-                    }
-                    preflight.assign(normalized, normalize(rhs));
                 }
                 case PathOperation.Free(var variable) -> {
                     if (phase != OperationPhase.RUNTIME_PATH_OPERATION
@@ -405,6 +410,14 @@ public final class GeneratedTestDataBuilder {
             markKnown(source);
             markKnown(destination);
             connect(destination, source);
+        }
+
+        private void store(String destination, String source, StructureModel structure) {
+            markFieldBaseKnown(destination);
+            String field = destination.substring(destination.indexOf('.') + 1);
+            if (structure.requireField(field).kind() == FieldModel.Kind.POINTER) {
+                assign(destination, source);
+            }
         }
 
         private void markKnown(String term) {

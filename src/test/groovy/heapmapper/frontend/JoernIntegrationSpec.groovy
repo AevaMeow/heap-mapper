@@ -812,7 +812,7 @@ class JoernIntegrationSpec extends Specification {
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })
-    def "rejects a real runtime field store before heap materialization"() {
+    def "translates a real runtime field store as a sequential heap update"() {
         given:
         def source = Path.of("examples/source/runtime_store_cell.c").toAbsolutePath()
         def target = new TargetPoint(
@@ -828,14 +828,39 @@ class JoernIntegrationSpec extends Specification {
         def slice = ((SourceAnalysisResult.Success) result).slice()
         def structure = new CpgStructureExtractor().extract(slice)
         def extracted = new CpgPathExtractor().extract(slice, target)
-        new CpgToPathTranslator().translate(
+        def translated = new CpgToPathTranslator().translate(
             extracted, structure, ENTRY_POINTERS.resolve(slice, extracted).symbolId())
+        def generation = new GeneratedTestDataGenerator().generate(translated)
 
         then:
         result instanceof SourceAnalysisResult.Success
-        def error = thrown(UnsupportedCpgTranslationException)
-        error.reason() ==
-            UnsupportedCpgTranslationException.Reason.UNSUPPORTED_RUNTIME_SEMANTICS
+        extracted.elements()*.kind() == [
+            CpgPathElement.Kind.CONTROL_PREDICATE,
+            CpgPathElement.Kind.FIELD_WRITE,
+            CpgPathElement.Kind.TARGET
+        ]
+        extracted.elements()[1].fieldAccesses()*.access() == [CpgNode.AccessKind.WRITE]
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Assign("head.next", "head"),
+            new PathOperation.Deref("head.value")
+        ]
+        translated.provenance()*.phase() == [
+            OperationPhase.INITIAL_STATE_CONSTRAINT,
+            OperationPhase.RUNTIME_PATH_OPERATION,
+            OperationPhase.TARGET_OPERATION
+        ]
+        translated.provenance()*.location()*.line() == [10, 13, 15]
+
+        and: "the entry structure does not contain the stored link"
+        generation instanceof TestDataGenerationResult.Success
+        def success = (TestDataGenerationResult.Success) generation
+        success.mapping().status() == ResultStatus.SAFE
+        success.mapping().inputStructure()[1].pointerFields() == [:]
+        success.mapping().object(1).pointerFields() == [next: new PointerValue.KnownPtr(1)]
+        success.testData().objects()*.id() == ["object_1"]
+        success.testData().objects()[0].pointerFields()["next"] ==
+            new GeneratedTestData.NullPointer(GeneratedTestData.ValueOrigin.UNCONSTRAINED_DEFAULT)
     }
 
     @Requires({ System.getProperty("heapmapper.joern.cli") != null })

@@ -1,11 +1,14 @@
 package heapmapper.generator;
 
 import heapmapper.extractor.ExtractedPath;
+import heapmapper.extractor.OperationPhase;
+import heapmapper.extractor.OperationProvenance;
 import heapmapper.mapper.AddressMapper;
 import heapmapper.model.InfeasiblePathException;
 import heapmapper.model.LegacyRepresentationException;
 import heapmapper.model.MappingResult;
 
+import java.util.List;
 import java.util.Objects;
 
 import static heapmapper.generator.TestDataGenerationResult.FailureReason;
@@ -29,7 +32,7 @@ public final class GeneratedTestDataGenerator {
                     path.document().entryPointer(),
                     path.document().targetFunction(),
                     path.document().structure())
-                    .processPath(path.document().operations());
+                    .processPath(path.document().operations(), phases(path));
         } catch (InfeasiblePathException infeasible) {
             Integer index = infeasible.operationIndex();
             return new TestDataGenerationResult.Failure(
@@ -56,6 +59,10 @@ public final class GeneratedTestDataGenerator {
                     FailureReason.UNSUPPORTED_POINTER_STATE,
                     unsupported.getMessage(), null, null);
         }
+    }
+
+    private static List<OperationPhase> phases(ExtractedPath path) {
+        return path.provenance().stream().map(OperationProvenance::phase).toList();
     }
 
     private static TestDataGenerationResult.Failure toFailure(

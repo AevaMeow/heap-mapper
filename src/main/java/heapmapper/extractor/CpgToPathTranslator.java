@@ -507,10 +507,6 @@ public final class CpgToPathTranslator {
                         "field dependency does not identify base symbol "
                                 + read.baseSymbolId());
             }
-            if (element.kind() == CpgPathElement.Kind.CONTROL_PREDICATE) {
-                throw unsupported(Reason.UNSUPPORTED_RUNTIME_SEMANTICS, element,
-                        "predicate depends on a runtime field store");
-            }
         }
     }
 
@@ -523,9 +519,7 @@ public final class CpgToPathTranslator {
                     "backend IR has no scalar assignment operation");
             case FIELD_READ -> new PathOperation.Deref(
                     renderField(requireFieldExpression(element), context, element, null));
-            case FIELD_WRITE -> throw unsupported(
-                    Reason.UNSUPPORTED_RUNTIME_SEMANTICS, element,
-                    "backend materializes field assignments as initial heap state");
+            case FIELD_WRITE -> translateFieldWrite(element, context);
             case ALLOCATION -> throw unsupported(
                     Reason.UNSUPPORTED_MEMORY_OPERATION, element,
                     "allocation size and runtime object lifetime are not represented safely");
@@ -745,6 +739,32 @@ public final class CpgToPathTranslator {
         String lhs = renderPointerSymbol(left.symbolId(), context, element);
         String rhs = renderPointerTerm(assignment.right(), context, element);
         return new PathOperation.Assign(lhs, rhs);
+    }
+
+    private static PathOperation translateFieldWrite(
+            CpgPathElement element,
+            Context context) {
+        CpgExpression.Binary assignment = requireAssignment(element);
+        if (!(assignment.left() instanceof CpgExpression.FieldRef destination)) {
+            throw unsupported(Reason.UNSUPPORTED_FIELD_ACCESS, element,
+                    "field store destination must be a one-level field");
+        }
+        if (isPointerTerm(destination, context)) {
+            return new PathOperation.Assign(
+                    renderField(destination, context, element, FieldModel.Kind.POINTER),
+                    renderPointerTerm(assignment.right(), context, element));
+        }
+        String lhs = renderField(destination, context, element, FieldModel.Kind.INT);
+        CpgExpression source = assignment.right();
+        if (source instanceof CpgExpression.IntegerLiteral literal) {
+            return new PathOperation.Assign(lhs, String.valueOf(literal.value()));
+        }
+        if (source instanceof CpgExpression.FieldRef origin && !isPointerTerm(origin, context)) {
+            return new PathOperation.Assign(
+                    lhs, renderField(origin, context, element, FieldModel.Kind.INT));
+        }
+        throw unsupported(Reason.UNSUPPORTED_EXPRESSION, element,
+                "integer field store requires an integer literal or an integer field");
     }
 
     private static PathOperation translateDeallocation(

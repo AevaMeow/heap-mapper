@@ -5,10 +5,12 @@ import heapmapper.extractor.ExtractedPath
 import heapmapper.extractor.OperationPhase
 import heapmapper.extractor.OperationProvenance
 import heapmapper.mapper.AddressMapper
+import heapmapper.model.FieldKey
 import heapmapper.model.FieldModel
 import heapmapper.model.MappingResult
 import heapmapper.model.PathDocument
 import heapmapper.model.PathOperation
+import heapmapper.model.PointerValue
 import heapmapper.model.ResultStatus
 import heapmapper.model.StructureModel
 import heapmapper.model.ViolationKind
@@ -274,7 +276,7 @@ class GeneratedTestDataSpec extends Specification {
         data.metadata().terminalOperationIndex() == 2
     }
 
-    def "rejects runtime pointer-field store before backend replay"() {
+    def "generates the entry structure for a runtime pointer-field store"() {
         given:
         def path = path([
             con("p != NULL"),
@@ -283,14 +285,121 @@ class GeneratedTestDataSpec extends Specification {
         ], [initial(), runtime(), target()])
 
         when:
-        def result = new GeneratedTestDataGenerator().generate(path)
+        def result = generate(path)
 
         then:
-        result instanceof TestDataGenerationResult.Failure
-        result.status() == Status.UNSUPPORTED_SEMANTICS
-        result.reasonCode() == "RUNTIME_FIELD_STORE_UNSUPPORTED"
-        result.operationIndex() == 1
-        result.provenance() == path.provenance()[1]
+        result.testData().objects()*.id() == ["object_1"]
+        result.testData().objects()[0].pointerFields()["next"] ==
+            new GeneratedTestData.NullPointer(UNCONSTRAINED_DEFAULT)
+        result.mapping().status() == ResultStatus.SAFE
+        result.mapping().memory() == [1: [:]]
+        result.mapping().object(1).pointerFields() == [next: new PointerValue.KnownPtr(1)]
+        result.testData().metadata().replayStatus() == ResultStatus.SAFE
+    }
+
+    def "keeps the value read before a runtime field store in the input only"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            con("p.next != NULL"),
+            assign("p.next", "NULL"),
+            deref("p.key")
+        ], [initial(), initial(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+
+        then:
+        result.testData().objects()*.id() == ["object_1", "object_2"]
+        reference(result.testData().objects()[0].pointerFields()["next"]).objectId() == "object_2"
+        result.mapping().inputStructure()[1].pointerFields() ==
+            [next: new PointerValue.KnownPtr(2)]
+        result.mapping().object(1).pointerFields() == [next: new PointerValue.NullPtr()]
+        result.mapping().status() == ResultStatus.SAFE
+    }
+
+    def "generates the default scalar for a field overwritten at runtime"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            assign("p.key", "42"),
+            con("p.key == 42"),
+            deref("p.key")
+        ], [initial(), runtime(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+
+        then:
+        result.testData().objects()[0].scalarFields()["key"] ==
+            new GeneratedTestData.ScalarValue(0, UNCONSTRAINED_DEFAULT)
+        result.mapping().object(1).scalarFields() == [key: 42]
+        result.mapping().values() == [:]
+        result.mapping().constraints() == ["p != NULL", "p.key == 42"]
+        result.mapping().status() == ResultStatus.SAFE
+    }
+
+    def "generates the constrained scalar for a field stored later"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            con("p.key == 7"),
+            assign("p.key", "9"),
+            deref("p.key")
+        ], [initial(), initial(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+
+        then:
+        result.testData().objects()[0].scalarFields()["key"] ==
+            new GeneratedTestData.ScalarValue(7, BACKEND_WITNESS)
+        result.mapping().object(1).scalarFields() == [key: 9]
+        result.mapping().values() == [new FieldKey(1, "key"): 7]
+        result.mapping().status() == ResultStatus.SAFE
+    }
+
+    def "reports a violation through a field stored at runtime"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            assign("p.next", "NULL"),
+            assign("q", "p.next"),
+            deref("q.key")
+        ], [initial(), runtime(), runtime(), target()])
+
+        when:
+        def result = generate(path)
+
+        then:
+        result.testData().objects()*.id() == ["object_1"]
+        result.mapping().status() == ResultStatus.VIOLATION
+        result.mapping().violationKind() == ViolationKind.NULL_DEREFERENCE
+        result.mapping().terminalOperationIndex() == 3
+        result.testData().metadata().replayViolationKind() == ViolationKind.NULL_DEREFERENCE
+        result.testData().metadata().terminalOperationIndex() == 3
+    }
+
+    def "regenerates the same input for a path with runtime field stores"() {
+        given:
+        def path = path([
+            con("p != NULL"),
+            assign("p.next", "NULL"),
+            assign("p.key", "5"),
+            deref("p.key")
+        ], [initial(), runtime(), runtime(), target()])
+
+        when:
+        def first = generate(path)
+        def second = generate(path)
+
+        then:
+        first.testData() == second.testData()
+        first.mapping().objects() == second.mapping().objects()
+        first.mapping().inputStructure() == second.mapping().inputStructure()
+        first.mapping().env() == second.mapping().env()
+        first.testData().objects()[0].scalarFields()["key"] ==
+            new GeneratedTestData.ScalarValue(0, UNCONSTRAINED_DEFAULT)
     }
 
     def "rejects runtime allocation before backend replay"() {
