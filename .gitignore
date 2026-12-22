@@ -51,4 +51,13 @@ temp/
 .DS_Store
 Thumbs.db
 
-/test/
+
+__pycache__/
+*.pyc
+
+.opencode/
+opencode.json
+
+.github/modernize/java-upgrade/
+
+docs/experiment-adapters/pilot-evidence.zip
