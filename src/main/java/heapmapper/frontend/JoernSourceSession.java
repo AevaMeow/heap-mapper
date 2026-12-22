@@ -1,5 +1,6 @@
 package heapmapper.frontend;
 
+import heapmapper.SourceDigest;
 import heapmapper.cpg.CpgSlice;
 import heapmapper.cpg.CpgSliceJsonReader;
 import heapmapper.cpg.OperationCandidate;
@@ -15,8 +16,6 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -161,6 +160,11 @@ public final class JoernSourceSession implements AutoCloseable {
 
     public SourceLanguage language() {
         return language;
+    }
+
+    /** Digest captured and checked when this CPG was built, not a later file read. */
+    public String sourceDigest(Path source) {
+        return sourceDigests.get(requireSessionSource(source));
     }
 
     public synchronized OperationCandidateCatalog discover() throws IOException {
@@ -488,22 +492,8 @@ public final class JoernSourceSession implements AutoCloseable {
 
     private static Map<Path, String> digestSources(List<Path> sources) throws IOException {
         var result = new LinkedHashMap<Path, String>();
-        for (Path source : sources) result.put(source, sha256(source));
+        for (Path source : sources) result.put(source, SourceDigest.sha256(source));
         return Map.copyOf(result);
-    }
-
-    private static String sha256(Path source) throws IOException {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (InputStream input = Files.newInputStream(source)) {
-                byte[] buffer = new byte[8192];
-                int count;
-                while ((count = input.read(buffer)) >= 0) digest.update(buffer, 0, count);
-            }
-            return java.util.HexFormat.of().formatHex(digest.digest());
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 is unavailable", impossible);
-        }
     }
 
     private static void copyResource(String resource, Path destination) throws IOException {
