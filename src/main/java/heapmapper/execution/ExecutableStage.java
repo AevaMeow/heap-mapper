@@ -5,6 +5,8 @@ import heapmapper.execution.ExecutableContractValidator.TargetOperation;
 import heapmapper.generator.GeneratedTestData;
 import heapmapper.model.ResultStatus;
 import heapmapper.model.ViolationKind;
+import heapmapper.pipeline.SourceTargetExecutionResult.CompilationStatus;
+import heapmapper.pipeline.SourceTargetExecutionResult.RunStatus;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -19,9 +21,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 import static heapmapper.execution.ExecutableTestResult.Status;
+import static heapmapper.execution.NativeTools.exactLineIndex;
+import static heapmapper.execution.NativeTools.sanitizerIndex;
 
 /** Instruments and executes one original C/C++ source in an isolated workspace. */
 public final class ExecutableStage {
@@ -43,9 +46,19 @@ public final class ExecutableStage {
     }
 
     public ExecutableTestResult execute(ExecutableTestRequest request) {
+        return execute(request, null);
+    }
+
+    public ExecutableTestResult execute(ExecutableTestRequest request, ControlArtifactExport export) {
         Objects.requireNonNull(request, "executable test request");
         Path workspace = null;
+        boolean retainWorkspace = false;
+        var point = request.slice().target().point();
+        CompilationStatus build = CompilationStatus.NOT_ATTEMPTED;
+        RunStatus run = RunStatus.NOT_ATTEMPTED;
+        ExecutableTestResult outcome = null;
         try {
+            if (export != null) export.preparing(point);
             var contract = contractValidator.validate(request);
             Language language = Language.forSource(request.source());
             if (language == Language.CPP
@@ -83,24 +96,35 @@ public final class ExecutableStage {
                     ast.stdout(), original, contract,
                     request.slice().target().point().location());
             Path instrumented = workspace.resolve("instrumented" + language.extension());
-            Files.write(instrumented, instrument(
+            byte[] instrumentedBytes = instrument(
                     original,
                     statement.insertionOffset(),
                     request.source(),
-                    markerFunction));
+                    markerFunction);
+            Files.write(instrumented, instrumentedBytes);
             Path harness = workspace.resolve("harness" + language.extension());
-            Files.writeString(
-                    harness,
-                    buildHarness(
+            String harnessText = buildHarness(
                             request.testData(),
-                            instrumented,
+                            instrumented.getFileName(),
                             statement.pointeeType(),
                             markerFunction,
                             markerToken,
-                            language),
-                    StandardCharsets.UTF_8);
+                            language);
+            Files.writeString(harness, harnessText, StandardCharsets.UTF_8);
             Path executable = workspace.resolve("test-program");
+            var environment = configuration.runtimeEnvironment();
+            if (export != null) {
+                retainWorkspace = true;
+                if (!export.publishPrepared(request, original, instrumentedBytes, harnessText, language.extension(),
+                        compileCommand(Path.of("source" + language.extension()), harness.getFileName(),
+                                executable.getFileName(), language), environment, workspace)) {
+                    return result(Status.ARTIFACT_EXPORT_FAILED, false, null, null, false,
+                            "prepared bundle could not be published to target directory", "", "");
+                }
+                retainWorkspace = false;
+            }
 
+            build = CompilationStatus.UNKNOWN;
             ProcessResult compilation = runProcess(
                     compileCommand(request.source(), harness, executable, language),
                     workspace,
@@ -108,39 +132,38 @@ public final class ExecutableStage {
                     configuration.compilationTimeout());
             String compilerOutput = compilation.combinedOutput();
             if (compilation.timedOut()) {
-                return result(Status.TIMEOUT, false, null, null, false,
+                return outcome = result(Status.TIMEOUT, false, null, null, false,
                         "instrumented program compilation timed out", compilerOutput, "");
             }
             if (compilation.outputLimitExceeded() || compilation.exitCode() != 0) {
-                return result(Status.COMPILE_ERROR, false, compilation.exitCode(), null, false,
+                build = CompilationStatus.FAILED;
+                return outcome = result(Status.COMPILE_ERROR, false, compilation.exitCode(), null, false,
                         compilation.outputLimitExceeded()
                                 ? "compiler output exceeded the configured limit"
                                 : "instrumented program compilation failed",
                         compilerOutput, "");
             }
 
+            build = CompilationStatus.SUCCEEDED;
+            if (export != null) export.update(point, build, run, null);
+            run = RunStatus.UNKNOWN;
             ProcessResult runtime = runProcess(
-                    List.of(executable.toString()),
-                    workspace,
-                    Map.of("ASAN_OPTIONS",
-                            "detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1:"
-                                    + "hard_rss_limit_mb="
-                                    + Math.max(1, configuration.memoryLimitBytes()
-                                            / (1024 * 1024))),
+                    List.of(executable.toString()), workspace, environment,
                     configuration.executionTimeout());
             String runtimeOutput = runtime.combinedOutput();
             boolean markerReached = containsMarker(runtime.stderr(), markerToken);
             if (runtime.timedOut()) {
-                return result(Status.TIMEOUT, markerReached, null, null, false,
+                return outcome = result(Status.TIMEOUT, markerReached, null, null, false,
                         "instrumented program execution timed out",
                         compilerOutput, runtimeOutput);
             }
             if (runtime.outputLimitExceeded()) {
-                return result(Status.TEST_FAILURE, markerReached, runtime.exitCode(), null, false,
+                return outcome = result(Status.TEST_FAILURE, markerReached, runtime.exitCode(), null, false,
                         "runtime output exceeded the configured limit",
                         compilerOutput, runtimeOutput);
             }
-            return classify(
+            run = RunStatus.COMPLETED;
+            return outcome = classify(
                     request,
                     contract.targetOperation(),
                     statement.line(),
@@ -153,10 +176,11 @@ public final class ExecutableStage {
             return result(Status.UNSUPPORTED, false, null, null, false,
                     error.getMessage(), "", "");
         } catch (IOException error) {
-            return result(Status.TEST_FAILURE, false, null, null, false,
+            return outcome = result(Status.TEST_FAILURE, false, null, null, false,
                     "executable stage I/O failure: " + error.getMessage(), "", "");
         } finally {
-            if (workspace != null) deleteRecursively(workspace);
+            if (export != null && build != CompilationStatus.NOT_ATTEMPTED) export.update(point, build, run, outcome);
+            if (workspace != null && !retainWorkspace) deleteRecursively(workspace);
         }
     }
 
@@ -250,26 +274,7 @@ public final class ExecutableStage {
             Path harness,
             Path executable,
             Language language) {
-        var command = new ArrayList<String>();
-        command.add(configuration.compiler());
-        addLanguageFlags(command, language);
-        command.add("-O0");
-        command.add("-g");
-        command.add("-Wall");
-        command.add("-Wextra");
-        command.add("-fno-omit-frame-pointer");
-        command.add("-fno-pie");
-        command.add("-no-pie");
-        command.add("-fsanitize=address");
-        command.add("-fno-sanitize-recover=all");
-        if (original.getParent() != null) {
-            command.add("-iquote");
-            command.add(original.getParent().toString());
-        }
-        command.add(harness.toString());
-        command.add("-o");
-        command.add(executable.toString());
-        return command;
+        return NativeTools.compile(configuration.compiler(), language == Language.CPP, original.getParent(), harness, executable);
     }
 
     private static void addLanguageFlags(List<String> command, Language language) {
@@ -371,94 +376,22 @@ public final class ExecutableStage {
         Path stdoutFile = Files.createTempFile(workspace, "stdout-", ".log");
         Path stderrFile = Files.createTempFile(workspace, "stderr-", ".log");
         try {
-            long cpuSeconds = Math.max(1, (timeout.toMillis() + 999) / 1000);
-            long fileBlocks = Math.max(2, (configuration.maxOutputBytes() + 511) / 512);
-            var limitedCommand = new ArrayList<String>();
-            limitedCommand.add("/bin/sh");
-            limitedCommand.add("-c");
-            limitedCommand.add("ulimit -t \"$1\"; ulimit -f \"$2\"; "
-                    + "shift 2; exec setsid \"$@\"");
-            limitedCommand.add("heap-mapper-process");
-            limitedCommand.add(Long.toString(cpuSeconds));
-            limitedCommand.add(Long.toString(fileBlocks));
-            limitedCommand.addAll(command);
-
-            ProcessBuilder builder = new ProcessBuilder(limitedCommand);
-            builder.directory(workspace.toFile());
-            builder.redirectOutput(stdoutFile.toFile());
-            builder.redirectError(stderrFile.toFile());
-            builder.environment().putAll(environment);
-            Process process = builder.start();
-            long processGroup = process.pid();
-            boolean finished;
-            try {
-                finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                killProcessGroup(processGroup);
-                process.destroyForcibly();
-                throw new IOException("process interrupted", error);
-            }
-            int exitCode;
-            if (!finished) {
-                killProcessGroup(processGroup);
-                process.destroyForcibly();
-                waitAfterDestroy(process);
-                exitCode = 124;
-            } else {
-                exitCode = process.exitValue();
-                killProcessGroup(processGroup);
-            }
-            long stdoutSize = Files.size(stdoutFile);
-            long stderrSize = Files.size(stderrFile);
-            boolean outputLimit = stdoutSize >= configuration.maxOutputBytes()
-                    || stderrSize >= configuration.maxOutputBytes();
+            var exit = NativeTools.run(command, workspace, environment, timeout,
+                    configuration.maxOutputBytes(), stdoutFile, stderrFile);
             return new ProcessResult(
-                    exitCode,
+                    exit.code(),
                     Files.readString(stdoutFile, StandardCharsets.UTF_8),
                     Files.readString(stderrFile, StandardCharsets.UTF_8),
-                    !finished,
-                    outputLimit);
+                    exit.timedOut(),
+                    exit.outputLimitExceeded());
         } finally {
             Files.deleteIfExists(stdoutFile);
             Files.deleteIfExists(stderrFile);
         }
     }
 
-    private static void killProcessGroup(long processGroup) {
-        try {
-            Process killer = new ProcessBuilder(
-                    "/bin/kill", "-KILL", "--", "-" + processGroup)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-            killer.waitFor(2, TimeUnit.SECONDS);
-        } catch (IOException ignored) {
-            // The process group may already be empty.
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private static void waitAfterDestroy(Process process) {
-        try {
-            process.waitFor(2, TimeUnit.SECONDS);
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
     private static boolean containsMarker(String stderr, String markerToken) {
         return exactLineIndex(stderr, markerToken) >= 0;
-    }
-
-    private static int exactLineIndex(String output, String value) {
-        int offset = 0;
-        for (String line : output.split("\\R", -1)) {
-            if (line.strip().equals(value)) return offset;
-            offset += line.length() + 1;
-        }
-        return -1;
     }
 
     private static boolean primaryFrameMatches(
@@ -485,15 +418,6 @@ public final class ExecutableStage {
             }
         }
         return false;
-    }
-
-    private static int sanitizerIndex(String output) {
-        String normalized = output.toLowerCase(Locale.ROOT);
-        int error = normalized.indexOf("error: addresssanitizer:");
-        int deadly = normalized.indexOf("addresssanitizer:deadlysignal");
-        if (error < 0) return deadly;
-        if (deadly < 0) return error;
-        return Math.min(error, deadly);
     }
 
     private static ViolationKind sanitizerKind(String output) {

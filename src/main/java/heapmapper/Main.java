@@ -144,7 +144,7 @@ public final class Main {
                         + "[--compiler <gcc|clang>] [--run]");
         System.err.println(
                 "       heap-mapper analyze-source <source.c|source.cc|source.cpp|source.cxx> "
-                        + "[--joern-cli <directory>] [--execute]");
+                        + "[--joern-cli <directory>] [--execute] [--output-dir <directory>]");
     }
 
     private static Path defaultExecutable(Path source) {

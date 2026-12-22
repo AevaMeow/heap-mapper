@@ -15,12 +15,15 @@ import heapmapper.extractor.CpgToPathTranslator
 import heapmapper.extractor.EntryPointerSymbolResolver
 import heapmapper.execution.ExecutableTestRequest
 import heapmapper.execution.ExecutableTestResult
+import heapmapper.execution.ControlArtifactExport
+import heapmapper.SourceDigest
 import heapmapper.frontend.JoernSliceBatchResult
 import heapmapper.generator.GeneratedTestDataGenerator
 import heapmapper.generator.TestDataGenerationResult
 import heapmapper.model.ResultStatus
 import heapmapper.model.ViolationKind
 import spock.lang.Specification
+import spock.lang.TempDir
 
 import java.nio.file.Path
 import java.time.Duration
@@ -30,6 +33,40 @@ import static heapmapper.pipeline.SourceTargetBatchResult.Stage
 import static heapmapper.pipeline.SourceTargetBatchResult.Status
 
 class SourceTargetBatchOrchestratorSpec extends Specification {
+
+    @TempDir Path temp
+
+    def 'a generated control graph is on disk before the executor returns #outcome'() {
+        given:
+        def slice = supportedSlice(12)
+        def batchResult = orchestrator.process(batch(success(slice)))
+        def point = slice.target().point()
+        def export = new ControlArtifactExport(temp, 'unused-by-graph', [point])
+        def response = new ExecutableTestResult(outcome, false, exitCode, null, false, 'fixture', '', '')
+        def graph = temp.resolve('targets/target-001/test-data.json')
+        def observed = []
+        def executor = { ExecutableTestRequest request ->
+            observed << [SourceDigest.sha256(graph), request.testData().is(batchResult.entries()[0].artifacts().generatedTestData())]
+            response
+        } as SourceTargetExecutionOrchestrator.Executor
+
+        when:
+        batchResult.entries().each(export::recordPreparation)
+        def execution = new SourceTargetExecutionOrchestrator(executor).process(batchResult).entries()[0]
+
+        then:
+        execution.execution() == response
+        export.status(point).status == 'GRAPH_ONLY'
+        observed == [[export.status(point).test_data_sha256, true]]
+        SourceDigest.sha256(graph) == observed[0][0]
+
+        where:
+        outcome                                            | exitCode
+        ExecutableTestResult.Status.TARGET_NOT_REACHED     | 0
+        ExecutableTestResult.Status.NO_EXPECTED_DIAGNOSTIC | 9
+        ExecutableTestResult.Status.COMPILE_ERROR          | 1
+        ExecutableTestResult.Status.TIMEOUT                | null
+    }
 
     private static final String FILE =
         Path.of("batch-pipeline.c").toAbsolutePath().normalize().toString()

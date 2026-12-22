@@ -159,7 +159,7 @@ public final class SourceTargetExecutionOrchestrator {
             case TARGET_REACHED, TARGET_NOT_REACHED, TARGET_ASAN_ERROR,
                     UNRELATED_ASAN_ERROR, NO_EXPECTED_DIAGNOSTIC -> Status.EXECUTED;
             case UNSUPPORTED -> Status.UNSUPPORTED;
-            case COMPILE_ERROR, TIMEOUT, TEST_FAILURE -> Status.TECHNICAL_FAILURE;
+            case ARTIFACT_EXPORT_FAILED, COMPILE_ERROR, TIMEOUT, TEST_FAILURE -> Status.TECHNICAL_FAILURE;
         };
     }
 
@@ -168,7 +168,7 @@ public final class SourceTargetExecutionOrchestrator {
             case TARGET_REACHED, TARGET_NOT_REACHED, TARGET_ASAN_ERROR,
                     UNRELATED_ASAN_ERROR, NO_EXPECTED_DIAGNOSTIC -> CompilationStatus.SUCCEEDED;
             case COMPILE_ERROR -> CompilationStatus.FAILED;
-            case UNSUPPORTED -> CompilationStatus.NOT_ATTEMPTED;
+            case UNSUPPORTED, ARTIFACT_EXPORT_FAILED -> CompilationStatus.NOT_ATTEMPTED;
             case TIMEOUT, TEST_FAILURE -> CompilationStatus.UNKNOWN;
         };
     }
@@ -177,7 +177,7 @@ public final class SourceTargetExecutionOrchestrator {
         return switch (status) {
             case TARGET_REACHED, TARGET_NOT_REACHED, TARGET_ASAN_ERROR,
                     UNRELATED_ASAN_ERROR, NO_EXPECTED_DIAGNOSTIC -> RunStatus.COMPLETED;
-            case UNSUPPORTED, COMPILE_ERROR -> RunStatus.NOT_ATTEMPTED;
+            case UNSUPPORTED, ARTIFACT_EXPORT_FAILED, COMPILE_ERROR -> RunStatus.NOT_ATTEMPTED;
             case TIMEOUT, TEST_FAILURE -> RunStatus.UNKNOWN;
         };
     }
@@ -189,7 +189,7 @@ public final class SourceTargetExecutionOrchestrator {
             case UNRELATED_ASAN_ERROR, NO_EXPECTED_DIAGNOSTIC ->
                     TargetReachStatus.NOT_OBSERVED;
             case TARGET_REACHED, TARGET_ASAN_ERROR -> TargetReachStatus.UNKNOWN;
-            case UNSUPPORTED, COMPILE_ERROR -> TargetReachStatus.NOT_ATTEMPTED;
+            case UNSUPPORTED, ARTIFACT_EXPORT_FAILED, COMPILE_ERROR -> TargetReachStatus.NOT_ATTEMPTED;
             case TIMEOUT, TEST_FAILURE -> TargetReachStatus.UNKNOWN;
         };
     }
@@ -199,7 +199,7 @@ public final class SourceTargetExecutionOrchestrator {
             case TARGET_ASAN_ERROR, UNRELATED_ASAN_ERROR -> SanitizerStatus.REPORTED;
             case TARGET_REACHED, TARGET_NOT_REACHED, NO_EXPECTED_DIAGNOSTIC ->
                     SanitizerStatus.NOT_REPORTED;
-            case UNSUPPORTED, COMPILE_ERROR -> SanitizerStatus.NOT_ATTEMPTED;
+            case UNSUPPORTED, ARTIFACT_EXPORT_FAILED, COMPILE_ERROR -> SanitizerStatus.NOT_ATTEMPTED;
             case TIMEOUT, TEST_FAILURE -> SanitizerStatus.UNKNOWN;
         };
     }
@@ -211,7 +211,7 @@ public final class SourceTargetExecutionOrchestrator {
             case UNRELATED_ASAN_ERROR -> DiagnosticCorrelation.NOT_MATCHED_TARGET;
             case TARGET_REACHED, TARGET_NOT_REACHED, NO_EXPECTED_DIAGNOSTIC ->
                     DiagnosticCorrelation.NO_DIAGNOSTIC;
-            case UNSUPPORTED, COMPILE_ERROR -> DiagnosticCorrelation.NOT_ATTEMPTED;
+            case UNSUPPORTED, ARTIFACT_EXPORT_FAILED, COMPILE_ERROR -> DiagnosticCorrelation.NOT_ATTEMPTED;
             case TIMEOUT, TEST_FAILURE -> DiagnosticCorrelation.UNKNOWN;
         };
     }

@@ -2,6 +2,7 @@ package heapmapper.execution;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Map;
 
 /** Local compiler and process limits for one executable-stage invocation. */
 public record ExecutableTestConfiguration(
@@ -34,6 +35,11 @@ public record ExecutableTestConfiguration(
                 Duration.ofSeconds(10),
                 8L * 1024 * 1024,
                 512L * 1024 * 1024);
+    }
+
+    public Map<String, String> runtimeEnvironment() {
+        return Map.of("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1:hard_rss_limit_mb="
+                + Math.max(1, memoryLimitBytes / (1024 * 1024)));
     }
 
     private static void requirePositive(Duration value, String label) {

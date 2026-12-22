@@ -22,6 +22,7 @@ public record ExecutableTestResult(
         UNRELATED_ASAN_ERROR,
         NO_EXPECTED_DIAGNOSTIC,
         UNSUPPORTED,
+        ARTIFACT_EXPORT_FAILED,
         COMPILE_ERROR,
         TIMEOUT,
         TEST_FAILURE

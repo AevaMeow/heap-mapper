@@ -3,6 +3,8 @@ package heapmapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import heapmapper.cpg.OperationCandidate;
 import heapmapper.cpg.TargetPoint;
+import heapmapper.execution.ControlArtifactExport;
+import heapmapper.execution.ExecutableStage;
 import heapmapper.frontend.JoernSessionMetrics;
 import heapmapper.frontend.JoernSourceFrontend;
 import heapmapper.frontend.SourceLanguage;
@@ -53,8 +55,12 @@ final class AnalyzeSourceCommand {
                 List<TargetPoint> targets = List.copyOf(uniqueTargets);
                 var slices = session.analyzeAll(targets);
                 var preparation = new SourceTargetBatchOrchestrator().process(slices);
+                var export = options.outputDir() == null ? null : new ControlArtifactExport(
+                        options.outputDir(), session.sourceDigest(options.source()), targets);
+                if (export != null) preparation.entries().forEach(export::recordPreparation);
+                var stage = new ExecutableStage();
                 SourceTargetExecutionResult execution = options.execute()
-                        ? new SourceTargetExecutionOrchestrator().process(preparation)
+                        ? new SourceTargetExecutionOrchestrator(request -> stage.execute(request, export)).process(preparation)
                         : null;
 
                 Map<String, Object> report = report(
@@ -63,11 +69,24 @@ final class AnalyzeSourceCommand {
                         kinds,
                         preparation,
                         execution,
+                        export,
                         session.language(),
                         session.metrics(),
                         elapsed(started));
+                report.put("source_sha256", session.sourceDigest(options.source()));
+                report.put("compile_standard", session.language() == SourceLanguage.C ? "c11" : "c++17");
+                if (options.outputDir() != null) {
+                    try {
+                        report.put("report_storage", Map.of("status", "SAVED", "file", "report.json"));
+                        saveReport(report, options.outputDir());
+                    } catch (IOException error) {
+                        report.put("report_storage", Map.of("status", "FAILED", "diagnostic", error.toString()));
+                        System.out.println(JSON.writeValueAsString(report));
+                        return 1;
+                    }
+                }
                 System.out.println(JSON.writeValueAsString(report));
-                return 0;
+                return export != null && export.failed() ? 1 : 0;
             }
         } catch (IllegalArgumentException error) {
             System.err.println("heap-mapper: " + compact(error.getMessage()));
@@ -78,6 +97,19 @@ final class AnalyzeSourceCommand {
         }
     }
 
+    static void saveReport(Map<String, Object> report, Path directory) throws IOException {
+        if (Files.isSymbolicLink(directory)) throw new IOException("output directory is a symbolic link");
+        Files.createDirectories(directory);
+        Path pending = Files.createTempFile(directory, ".report-", ".tmp");
+        try {
+            JSON.writeValue(pending.toFile(), report);
+            // Publish a complete document and never replace an earlier run (Linux).
+            Files.createLink(directory.resolve("report.json"), pending);
+        } finally {
+            Files.deleteIfExists(pending);
+        }
+    }
+
     private static Options parse(String[] args) {
         String source = null;
         String configuredJoern = System.getProperty("heapmapper.joern.cli");
@@ -85,11 +117,18 @@ final class AnalyzeSourceCommand {
                 ? null
                 : configuredJoern;
         boolean execute = false;
+        Path outputDir = null;
 
         for (int index = 0; index < args.length; index++) {
             switch (args[index]) {
                 case "--joern-cli" -> joernCli = optionValue(args, ++index, "--joern-cli");
                 case "--execute" -> execute = true;
+                case "--output-dir" -> {
+                    if (outputDir != null) throw new IllegalArgumentException("duplicate --output-dir");
+                    String value = optionValue(args, ++index, "--output-dir");
+                    if (value.isBlank()) throw new IllegalArgumentException("empty --output-dir");
+                    outputDir = Path.of(value);
+                }
                 default -> {
                     if (args[index].startsWith("--")) {
                         throw new IllegalArgumentException("unknown analyze-source option "
@@ -124,7 +163,7 @@ final class AnalyzeSourceCommand {
                     "Joern CLI directory must contain executable joern-parse and joern: "
                             + joernPath);
         }
-        return new Options(sourcePath, language, joernPath, execute);
+        return new Options(sourcePath, language, joernPath, execute, outputDir);
     }
 
     private static String optionValue(String[] args, int index, String option) {
@@ -140,6 +179,7 @@ final class AnalyzeSourceCommand {
             Map<TargetPoint, OperationCandidate.Kind> kinds,
             SourceTargetBatchResult preparation,
             SourceTargetExecutionResult execution,
+            ControlArtifactExport export,
             SourceLanguage language,
             JoernSessionMetrics metrics,
             long totalNanos) {
@@ -149,7 +189,7 @@ final class AnalyzeSourceCommand {
         report.put("language", language.name());
         report.put("mode", options.execute() ? "GENERATE_AND_EXECUTE" : "GENERATE_ONLY");
         report.put("discovered_candidates", discoveredCandidates);
-        report.put("targets", targetReports(kinds, preparation, execution));
+        report.put("targets", targetReports(kinds, preparation, execution, export));
         report.put("timings", timingReport(metrics, totalNanos));
         return report;
     }
@@ -157,7 +197,7 @@ final class AnalyzeSourceCommand {
     private static List<Map<String, Object>> targetReports(
             Map<TargetPoint, OperationCandidate.Kind> kinds,
             SourceTargetBatchResult preparation,
-            SourceTargetExecutionResult execution) {
+            SourceTargetExecutionResult execution, ControlArtifactExport export) {
         var results = new ArrayList<Map<String, Object>>(preparation.entries().size());
         for (int index = 0; index < preparation.entries().size(); index++) {
             SourceTargetBatchResult.TargetResult prepared = preparation.entries().get(index);
@@ -165,6 +205,8 @@ final class AnalyzeSourceCommand {
                     ? null
                     : execution.entries().get(index);
             var target = new LinkedHashMap<String, Object>();
+            target.put("target_id", prepared.target().function() + "@" + prepared.target().location().line()
+                    + ":" + prepared.target().location().column());
             target.put("kind", enumName(kinds.get(prepared.target())));
             target.put("function", prepared.target().function());
             target.put("file", prepared.target().location().file());
@@ -172,6 +214,7 @@ final class AnalyzeSourceCommand {
             target.put("column", prepared.target().location().column());
             target.put("preparation", preparationReport(prepared));
             target.put("execution", executed == null ? null : executionReport(executed));
+            if (export != null) target.put("artifacts", export.status(prepared.target()));
             results.add(target);
         }
         return results;
@@ -200,6 +243,14 @@ final class AnalyzeSourceCommand {
         report.put("path_verification", result.pathVerificationStatus().name());
         report.put("sanitizer", result.sanitizerStatus().name());
         report.put("diagnostic_correlation", result.diagnosticCorrelation().name());
+        var observed = result.execution();
+        if (result.compilationStatus() == SourceTargetExecutionResult.CompilationStatus.FAILED && observed != null) {
+            report.put("compiler_diagnostic", compact(observed.compilerOutput()));
+        }
+        report.put("stage_outcome", observed == null ? null : observed.status().name());
+        report.put("stage_exit_code", observed == null ? null : observed.exitCode());
+        report.put("observed_error_kind", observed == null ? null : enumName(observed.sanitizerViolationKind()));
+        report.put("expected_class_match", "NOT_EVALUATED");
         report.put("diagnostic", compact(result.diagnostic()));
         report.put("execution_nanos", result.executionTime().toNanos());
         return report;
@@ -250,5 +301,5 @@ final class AnalyzeSourceCommand {
     }
 
     private record Options(
-            Path source, SourceLanguage language, Path joernCli, boolean execute) {}
+            Path source, SourceLanguage language, Path joernCli, boolean execute, Path outputDir) {}
 }
