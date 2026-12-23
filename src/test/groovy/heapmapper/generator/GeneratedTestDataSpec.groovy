@@ -639,7 +639,7 @@ class GeneratedTestDataSpec extends Specification {
         def path = path([con("p != NULL"), deref("p.key")], [initial(), target()])
         def actual = new AddressMapper("p", "inspect", NODE)
             .processPath(path.document().operations())
-        def malformed = copyMapping(actual, [1: [:], 2: [:]], actual.env(), actual.values(),
+        def malformed = copyMapping(actual, [1: [next: null], 2: [:]], actual.env(), actual.values(),
             [1: "allocated", 2: "allocated"], [1, 2] as Set)
 
         when:

@@ -9,7 +9,6 @@ import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
 import heapmapper.model.ViolationKind;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +43,7 @@ public final class GeneratedTestDataValidator {
         Map<String, GeneratedTestData.HeapObject> objects = validateStructure(data);
         validateMetadata(data, path, mapping, objects);
         validateConstraints(data, path, mapping, objects);
+        InputStructureValidator.validateEntryConsistency(data, mapping);
     }
 
     public Map<String, GeneratedTestData.HeapObject> validateStructure(
@@ -80,14 +80,7 @@ public final class GeneratedTestDataValidator {
             }
         }
 
-        Set<String> reachable = reachableObjects(data.root(), objects);
-        if (!reachable.equals(objects.keySet())) {
-            Set<String> unreachable = new LinkedHashSet<>(objects.keySet());
-            unreachable.removeAll(reachable);
-            throw invalid(Reason.UNREACHABLE_INPUT_OBJECT,
-                    "generated objects are unreachable from root: " + unreachable,
-                    null, null);
-        }
+        InputStructureValidator.validateGeneratedStructure(data, objects);
         return Map.copyOf(objects);
     }
 
@@ -461,30 +454,6 @@ public final class GeneratedTestDataValidator {
                         path, null);
             }
         }
-    }
-
-    private static Set<String> reachableObjects(
-            GeneratedTestData.PointerValue root,
-            Map<String, GeneratedTestData.HeapObject> objects) {
-        var result = new LinkedHashSet<String>();
-        if (!(root instanceof GeneratedTestData.ObjectReference reference)) return result;
-        var queue = new ArrayDeque<String>();
-        queue.add(reference.objectId());
-        while (!queue.isEmpty()) {
-            String objectId = queue.removeFirst();
-            if (!result.add(objectId)) continue;
-            GeneratedTestData.HeapObject object = objects.get(objectId);
-            if (object == null) {
-                throw invalid(Reason.DANGLING_INPUT_REFERENCE,
-                        "root graph references missing object " + objectId, null, null);
-            }
-            object.pointerFields().values().forEach(pointer -> {
-                if (pointer instanceof GeneratedTestData.ObjectReference child) {
-                    queue.addLast(child.objectId());
-                }
-            });
-        }
-        return result;
     }
 
     private static List<String> expectedConstraints(ExtractedPath path) {

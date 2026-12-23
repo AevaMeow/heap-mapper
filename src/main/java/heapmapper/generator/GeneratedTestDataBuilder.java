@@ -20,7 +20,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 import static heapmapper.generator.GeneratedTestData.ValueOrigin.BACKEND_WITNESS;
@@ -51,31 +50,19 @@ public final class GeneratedTestDataBuilder {
         }
 
         Integer rootAddress = mapping.env().get(rootVariable);
+        InputStructureValidator.validateEntryStructure(mapping, rootAddress);
+        validateWitnessObjects(path, mapping);
         if (rootAddress == null) {
-            if (!mapping.inputAddresses().isEmpty()) {
-                throw failure(Reason.UNREACHABLE_INPUT_OBJECT,
-                        "NULL root witness contains independent input objects", path, null);
-            }
-            var result = new GeneratedTestData(
+            return new GeneratedTestData(
                     rootVariable,
                     path.document().targetFunction(),
                     new GeneratedTestData.NullPointer(BACKEND_WITNESS),
                     mapping.structure(),
                     List.of(),
                     metadata(path, mapping, Map.of()));
-            return result;
         }
-        requireInputAddress(rootAddress, mapping, path, null);
 
-        validateWitnessFields(path, mapping);
-        LinkedHashMap<Integer, String> objectIds = discoverObjects(rootAddress, path, mapping);
-        if (!objectIds.keySet().equals(mapping.inputAddresses())) {
-            Set<Integer> unreachable = new TreeSet<>(mapping.inputAddresses());
-            unreachable.removeAll(objectIds.keySet());
-            throw failure(Reason.UNREACHABLE_INPUT_OBJECT,
-                    "input objects are not reachable from the entry pointer: " + unreachable,
-                    path, null);
-        }
+        LinkedHashMap<Integer, String> objectIds = discoverObjects(rootAddress, mapping);
 
         var objects = new ArrayList<GeneratedTestData.HeapObject>(objectIds.size());
         for (Map.Entry<Integer, String> entry : objectIds.entrySet()) {
@@ -218,7 +205,6 @@ public final class GeneratedTestDataBuilder {
 
     private static LinkedHashMap<Integer, String> discoverObjects(
             int rootAddress,
-            ExtractedPath path,
             MappingResult mapping) {
         var ids = new LinkedHashMap<Integer, String>();
         var queue = new ArrayDeque<Integer>();
@@ -226,14 +212,10 @@ public final class GeneratedTestDataBuilder {
         queue.add(rootAddress);
         while (!queue.isEmpty()) {
             int address = queue.removeFirst();
-            requireInputAddress(address, mapping, path, null);
             Map<String, Integer> fields = mapping.memory().get(address);
             for (FieldModel field : mapping.structure().pointerFields()) {
-                if (!fields.containsKey(field.name())) continue;
                 Integer target = fields.get(field.name());
-                if (target == null) continue;
-                requireInputAddress(target, mapping, path, null);
-                if (!ids.containsKey(target)) {
+                if (target != null && !ids.containsKey(target)) {
                     ids.put(target, "object_" + (ids.size() + 1));
                     queue.addLast(target);
                 }
@@ -285,58 +267,12 @@ public final class GeneratedTestDataBuilder {
                 objectId, mapping.structure().name(), scalars, pointers);
     }
 
-    private static void validateWitnessFields(ExtractedPath path, MappingResult mapping) {
+    private static void validateWitnessObjects(ExtractedPath path, MappingResult mapping) {
         if (!mapping.memory().keySet().equals(mapping.inputAddresses())
                 || !mapping.nodeStates().keySet().equals(mapping.inputAddresses())) {
             throw failure(Reason.UNRESOLVED_INPUT_ADDRESS,
                     "supported replay contains objects outside the input-address set",
                     path, null);
-        }
-        for (Integer address : mapping.inputAddresses()) {
-            requireInputAddress(address, mapping, path, null);
-            String state = mapping.nodeStates().get(address);
-            if (!"allocated".equals(state) && !"freed".equals(state)) {
-                throw failure(Reason.BACKEND_RESULT_MISMATCH,
-                        "input pseudo-address has unknown terminal state " + state,
-                        path, null);
-            }
-            for (String fieldName : mapping.memory().get(address).keySet()) {
-                try {
-                    mapping.structure().requirePointerField(fieldName);
-                } catch (IllegalArgumentException error) {
-                    throw failure(Reason.INCOMPLETE_INITIAL_STATE,
-                            "backend pointer witness contains invalid field " + fieldName,
-                            path, null);
-                }
-            }
-        }
-        for (Map.Entry<FieldKey, Integer> value : mapping.values().entrySet()) {
-            if (!mapping.inputAddresses().contains(value.getKey().address())) {
-                throw failure(Reason.UNRESOLVED_INPUT_ADDRESS,
-                        "scalar witness belongs to a non-input pseudo-address "
-                                + value.getKey().address(), path, null);
-            }
-            try {
-                mapping.structure().requireIntegerField(value.getKey().field());
-            } catch (IllegalArgumentException error) {
-                throw failure(Reason.INCOMPLETE_INITIAL_STATE,
-                        "backend scalar witness contains invalid field "
-                                + value.getKey().field(), path, null);
-            }
-        }
-    }
-
-    private static void requireInputAddress(
-            int address,
-            MappingResult mapping,
-            ExtractedPath path,
-            Integer operationIndex) {
-        if (!mapping.inputAddresses().contains(address)
-                || !mapping.memory().containsKey(address)
-                || !mapping.nodeStates().containsKey(address)) {
-            throw failure(Reason.UNRESOLVED_INPUT_ADDRESS,
-                    "pseudo-address is not a complete input object: " + address,
-                    path, operationIndex);
         }
     }
 
