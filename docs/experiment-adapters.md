@@ -4,11 +4,14 @@
 
 ## Как получить оценку сохранённого теста
 
-Требуются Python 3 (стандартная библиотека), Java 21 и собранный `target/heap-mapper-1.0.0-all.jar`. Путь к другому JAR задаётся `--jar`. Чтобы повторить эти команды с сохранёнными первичными данными, из корня проекта распакуйте [архив пилота](experiment-adapters/pilot-evidence.zip) в новый каталог:
+Требуются Python 3 (стандартная библиотека), Java 21 и собранный `target/heap-mapper-1.0.0-all.jar`. Путь к другому JAR задаётся `--jar`. `PilotAdaptersSpec` также требует `python3` в `PATH`: без него тесты адаптеров пропускаются с указанием причины.
+
+Сохранённые первичные данные наблюдений — дополнительные материалы; архив `pilot-evidence.zip` с ними хранится отдельно от репозитория и в Git не входит. Его отсутствие не мешает сборке и тестам: `PilotAdaptersSpec` использует только ресурсы из `src/test/resources/pilot-adapters/`. Чтобы повторить команды с сохранёнными первичными данными, распакуйте архив из места его хранения в новый каталог и задайте путь к нему в `E`:
 
 ```bash
+E=/path/to/pilot-evidence.zip
 P=$(mktemp -d)
-unzip -q docs/experiment-adapters/pilot-evidence.zip -d "$P"
+unzip -q "$E" -d "$P"
 A=tools/pilot_adapters/adapt.py
 PROFILE=docs/experiment-adapters/bounded-pilot.json
 

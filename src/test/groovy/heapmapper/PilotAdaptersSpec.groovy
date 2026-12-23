@@ -1,15 +1,24 @@
 package heapmapper
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.opentest4j.TestAbortedException
 import spock.lang.Specification
 import spock.lang.TempDir
 
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 
 class PilotAdaptersSpec extends Specification {
     @TempDir Path temp
     def json = new ObjectMapper()
+
+    private static final Path PYTHON3 = System.getenv('PATH')?.split(File.pathSeparator)
+        ?.collect { Path.of(it, 'python3') }?.find { Files.isExecutable(it) }
+
+    def setup() {
+        if (PYTHON3 == null) throw new TestAbortedException('python3 is not on PATH: adapter tests are skipped')
+    }
 
     private void run(List command) {
         def log = temp.resolve('cli.log').toFile()
