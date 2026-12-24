@@ -10,6 +10,7 @@ import heapmapper.cpg.TargetPoint;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -92,7 +93,25 @@ public final class CpgPathExtractor {
                 targetElement,
                 elements,
                 dataDependencies,
-                controlDependencies);
+                controlDependencies,
+                declarations(slice));
+    }
+
+    private static Map<String, ExtractedCpgPath.Declaration> declarations(CpgSlice slice) {
+        var declarations = new LinkedHashMap<String, ExtractedCpgPath.Declaration>();
+        slice.nodes().stream()
+                .filter(node -> node.kind() == CpgNode.Kind.LOCAL)
+                .forEach(node -> node.definitions().forEach(symbol -> declarations.put(symbol.id(),
+                        new ExtractedCpgPath.Declaration(node.location(), hasInitializer(slice, symbol)))));
+        return declarations;
+    }
+
+    private static boolean hasInitializer(CpgSlice slice, CpgNode.Symbol declared) {
+        return slice.nodes().stream()
+                .filter(node -> node.kind() != CpgNode.Kind.LOCAL)
+                .anyMatch(node -> node.definitions().stream().anyMatch(symbol ->
+                        symbol.id().equals(declared.id())
+                                && ExtractedCpgPath.Declaration.initializes(symbol, node.location())));
     }
 
     private static CpgNode resolveTarget(

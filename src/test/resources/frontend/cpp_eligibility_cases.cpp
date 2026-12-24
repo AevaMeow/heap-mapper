@@ -178,3 +178,13 @@ void local_reference(EligibleCell *root) {
     EligibleCell &alias = *root;
     (void)alias;
 }
+
+void static_local_target(EligibleCell *root) {
+    static EligibleCell *saved = root;
+    (void)saved;
+}
+
+void automatic_local_target(EligibleCell *root) {
+    EligibleCell *automatic = root->next;
+    (void)automatic;
+}

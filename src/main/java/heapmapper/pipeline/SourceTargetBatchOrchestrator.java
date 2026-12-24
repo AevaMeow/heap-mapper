@@ -130,15 +130,7 @@ public final class SourceTargetBatchOrchestrator {
         }
 
         if (generation instanceof TestDataGenerationResult.Failure failure) {
-            Status status = switch (failure.status()) {
-                case UNSAT -> Status.UNSAT;
-                case UNSUPPORTED_SEMANTICS -> Status.UNSUPPORTED;
-                case MISSING_WITNESS, INVALID_WITNESS, INCOMPLETE_INITIAL_STATE ->
-                        Status.TECHNICAL_FAILURE;
-                case SUCCESS -> throw new IllegalStateException(
-                        "generation failure must not have SUCCESS status");
-            };
-            return failure(target, status, Stage.TRANSLATION, Stage.GENERATION,
+            return failure(target, status(failure.status()), Stage.TRANSLATION, Stage.GENERATION,
                     failure.reasonCode(), failure.diagnostic(), artifacts, started);
         }
 
@@ -180,6 +172,17 @@ public final class SourceTargetBatchOrchestrator {
                 : error.getClass().getSimpleName() + ": " + error.getMessage();
         return failure(target, Status.TECHNICAL_FAILURE, lastSuccessful, failed,
                 "UNEXPECTED_EXCEPTION", message, artifacts, started);
+    }
+
+    static Status status(TestDataGenerationResult.Status generation) {
+        return switch (generation) {
+            case UNSAT -> Status.UNSAT;
+            case UNSUPPORTED_SEMANTICS, MISSING_WITNESS, INCOMPLETE_INITIAL_STATE ->
+                    Status.UNSUPPORTED;
+            case INVALID_WITNESS -> Status.TECHNICAL_FAILURE;
+            case SUCCESS -> throw new IllegalStateException(
+                    "generation failure must not have SUCCESS status");
+        };
     }
 
     private static TargetResult failure(

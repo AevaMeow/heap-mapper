@@ -131,7 +131,8 @@ public final class CpgSliceJsonReader {
                     requiredString(node, "declaration_id"),
                     requiredString(node, "name"),
                     requiredString(node, "type_id"),
-                    requiredInt(node, "pointer_depth")));
+                    requiredInt(node, "pointer_depth"),
+                    node.hasNonNull("location") ? parseLocation(node.get("location")) : null));
         }
         return symbols;
     }

@@ -52,24 +52,54 @@ class PointerDeclarationGenerationSpec extends Specification {
         success.testData().objects().size() == 1
     }
 
-    def "a declaration that stays uninitialized is an unsupported pointer state, not a technical failure"() {
+    def "an unused uninitialized declaration does not prevent generation"() {
+        given:
+        def declared = path([
+                con("p != NULL"),
+                new PathOperation.Declare("q", new PointerValue.UninitializedPtr()),
+                der("p.key")], [initial(), runtime(), target()])
+        def withoutDeclaration = path([con("p != NULL"), der("p.key")], [initial(), target()])
+
+        when:
+        def result = new GeneratedTestDataGenerator().generate(declared)
+
+        then:
+        result.status() == Status.SUCCESS
+        def success = (TestDataGenerationResult.Success) result
+        success.mapping().variables()["q"] instanceof PointerValue.UninitializedPtr
+        success.mapping().inputStructure().keySet() == [1] as Set
+        success.testData().objects()*.id() == ["object_1"]
+        def baseline = (TestDataGenerationResult.Success) new GeneratedTestDataGenerator().generate(withoutDeclaration)
+        success.testData().objects() == baseline.testData().objects()
+        success.testData().root() == baseline.testData().root()
+        success.testData().metadata().witnessPseudoAddresses() == baseline.testData().metadata().witnessPseudoAddresses()
+        success.mapping().inputStructure() == baseline.mapping().inputStructure()
+        success.mapping().variables()["p"] == baseline.mapping().variables()["p"]
+
+        when:
+        new GeneratedTestDataValidator().validate(success.testData(), declared, success.mapping())
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "a use of an uninitialized pointer at the target is reported as unsupported for generation"() {
         given:
         def path = path([
                 con("p != NULL"),
                 new PathOperation.Declare("q", new PointerValue.UninitializedPtr()),
-                der("p.key")], [initial(), runtime(), target()])
+                der("q.key")], [initial(), runtime(), target()])
 
         when:
         def result = new GeneratedTestDataGenerator().generate(path)
 
         then:
         result.status() == Status.UNSUPPORTED_SEMANTICS
-        def failure = (TestDataGenerationResult.Failure) result
-        failure.reason() == FailureReason.UNSUPPORTED_POINTER_STATE
-        failure.diagnostic().contains("uninitialized pointer")
+        ((TestDataGenerationResult.Failure) result).reason() == FailureReason.UNSUPPORTED_POINTER_STATE
+        ((TestDataGenerationResult.Failure) result).diagnostic().contains("uninitialized pointer")
     }
 
-    def "a use of an uninitialized pointer at the target is reported as unsupported for generation"() {
+    def "a path without the entry pointer is a missing witness even if it also uses an uninitialized pointer"() {
         given:
         def path = path([
                 new PathOperation.Declare("q", new PointerValue.UninitializedPtr()),
@@ -79,8 +109,8 @@ class PointerDeclarationGenerationSpec extends Specification {
         def result = new GeneratedTestDataGenerator().generate(path)
 
         then:
-        result.status() == Status.UNSUPPORTED_SEMANTICS
-        ((TestDataGenerationResult.Failure) result).reason() == FailureReason.UNSUPPORTED_POINTER_STATE
+        result.status() == Status.MISSING_WITNESS
+        ((TestDataGenerationResult.Failure) result).reason() == FailureReason.UNRESOLVED_ENTRY_POINTER
     }
 
     def "an invalid declaration is reported as unsupported backend semantics"() {

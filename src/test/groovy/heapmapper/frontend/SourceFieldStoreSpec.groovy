@@ -33,7 +33,7 @@ import static heapmapper.generator.GeneratedTestData.ValueOrigin.UNCONSTRAINED_D
 @Requires({ System.getProperty("heapmapper.joern.cli") != null })
 class SourceFieldStoreSpec extends Specification {
 
-    private static final def UNINITIALIZED = new PointerValue.UninitializedPtr()
+    private static final def UNKNOWN = new PointerValue.UnknownPtr()
     private static final def DEFAULT_NULL = new GeneratedTestData.NullPointer(UNCONSTRAINED_DEFAULT)
     private static final def DEFAULT_ZERO = new GeneratedTestData.ScalarValue(0, UNCONSTRAINED_DEFAULT)
 
@@ -71,7 +71,7 @@ class SourceFieldStoreSpec extends Specification {
         run.translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
             new PathOperation.Assign("head.next", "head"),
-            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Declare("second", UNKNOWN),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Deref("second.value")
         ]
@@ -102,7 +102,7 @@ class SourceFieldStoreSpec extends Specification {
             new PathOperation.Constraint("head != NULL"),
             new PathOperation.Assign("head.next", "NULL"),
             new PathOperation.Assign("head.next", "head"),
-            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Declare("second", UNKNOWN),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Deref("second.value")
         ]
@@ -121,9 +121,9 @@ class SourceFieldStoreSpec extends Specification {
         run.translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
             new PathOperation.Constraint("head.next != NULL"),
-            new PathOperation.Declare("first", UNINITIALIZED),
+            new PathOperation.Declare("first", UNKNOWN),
             new PathOperation.Assign("first", "head.next"),
-            new PathOperation.Declare("second", UNINITIALIZED),
+            new PathOperation.Declare("second", UNKNOWN),
             new PathOperation.Assign("second", "first.next"),
             new PathOperation.Assign("head.next", "second"),
             new PathOperation.Assign("first.next", "head"),
@@ -161,10 +161,10 @@ class SourceFieldStoreSpec extends Specification {
         run.translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
             new PathOperation.Constraint("head.next != NULL"),
-            new PathOperation.Declare("node", UNINITIALIZED),
+            new PathOperation.Declare("node", UNKNOWN),
             new PathOperation.Assign("node", "head.next"),
             new PathOperation.Assign("node.value", "3"),
-            new PathOperation.Declare("again", UNINITIALIZED),
+            new PathOperation.Declare("again", UNKNOWN),
             new PathOperation.Assign("again", "head.next"),
             new PathOperation.Deref("again.value")
         ]

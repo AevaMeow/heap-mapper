@@ -112,6 +112,78 @@ class CpgPathExtractorSpec extends Specification {
         path.targetNode().dataDependencyIds() == [assignment.id()]
     }
 
+    def "keeps the declaration of each local pointer and no element for its declaration node"() {
+        given:
+        def local = local(X)
+        def assignment = assignment("assign", 10, X, field(P, "next"), [P])
+        def target = target("target", 11, field(X, "value"), [X])
+
+        when:
+        def path = extract([local, assignment, target], [
+            cfg(assignment, target, NONE), data(assignment, target, X)
+        ], target)
+
+        then:
+        path.declarations() == [(X.id()): new ExtractedCpgPath.Declaration(local.location(), false)]
+        path.elements()*.nodeId() == [assignment.id(), target.id()]
+        path.elements()*.kind() == [
+            CpgPathElement.Kind.POINTER_ASSIGNMENT,
+            CpgPathElement.Kind.TARGET
+        ]
+    }
+
+    def "a local pointer is initialized only when an assignment in the slice is not located at its destination"() {
+        given:
+        def local = local(X)
+        def initializer = node("init", CpgNode.Kind.ASSIGNMENT, 10,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(X), field(P, "next")),
+            null, [occurrence(X, new SourceLocation(FILE, 10, 11))], [P], fields(field(P, "next")))
+        def statement = node("later", CpgNode.Kind.ASSIGNMENT, 12,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(X), ref(P)),
+            null, [occurrence(X, new SourceLocation(FILE, 12, 1))], [P], [])
+        def target = target("target", 13, field(X, "value"), [X])
+
+        when:
+        def path = extract([local, initializer, statement, target], [
+            cfg(initializer, statement, NONE), cfg(statement, target, NONE),
+            data(statement, target, X)
+        ], target)
+
+        then:
+        path.declarations() == [(X.id()): new ExtractedCpgPath.Declaration(local.location(), true)]
+
+        when:
+        def plain = node("plain", CpgNode.Kind.ASSIGNMENT, 12,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(X), ref(P)),
+            null, [X], [P], [])
+        def unlocated = extract([local, plain, target], [cfg(plain, target, NONE)], target)
+
+        then:
+        unlocated.declarations() == [(X.id()): new ExtractedCpgPath.Declaration(local.location(), false)]
+    }
+
+    def "a slice without local declarations yields no declarations"() {
+        given:
+        def guard = control("guard", 10, binary(
+            CpgExpression.BinaryOperator.NOT_EQUALS,
+            ref(P),
+            new CpgExpression.NullLiteral()
+        ), [P])
+        def target = target("target", 11, field(P, "value"), [P])
+
+        when:
+        def path = extract([guard, target], [
+            cfg(guard, target, TRUE), controlEdge(guard, target, TRUE)
+        ], target)
+
+        then:
+        path.declarations().isEmpty()
+
+        and: "the five-argument construction of a path carries no declarations"
+        new ExtractedCpgPath(new TargetPoint("inspect", target.location()), path.targetNode(),
+                path.elements(), path.dataDependencies(), path.controlDependencies()).declarations().isEmpty()
+    }
+
     def "orders free before the target without treating it as initial state"() {
         given:
         def free = callNode("free", 10, CpgNode.Kind.DEALLOCATION,
@@ -330,6 +402,11 @@ class CpgPathExtractorSpec extends Specification {
                 new CpgTypeDecl.Field("next", CpgTypeDecl.FieldKind.POINTER,
                     "${TYPE}:pointer:1", TYPE, 1, new SourceLocation(FILE, 3, 11))
             ])
+    }
+
+    private static CpgNode.Symbol occurrence(CpgNode.Symbol symbol, SourceLocation location) {
+        new CpgNode.Symbol(symbol.id(), symbol.declarationId(), symbol.name(), symbol.typeId(),
+                symbol.pointerDepth(), location)
     }
 
     private static CpgNode local(CpgNode.Symbol local) {

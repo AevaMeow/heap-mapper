@@ -108,13 +108,53 @@ def declarationId(declaration: StoredNode): String = declaration match {
   case _ => fail(s"unsupported symbol declaration ${declaration.label}")
 }
 
-def symbol(declaration: StoredNode, declarations: List[TypeDecl]): Obj =
+def symbol(
+  declaration: StoredNode,
+  declarations: List[TypeDecl],
+  occurrence: Option[Identifier],
+  sourceFile: String
+): Obj =
   Obj(
     "id" -> Str(symbolId(declaration)),
     "declaration_id" -> Str(declarationId(declaration)),
     "name" -> Str(declarationName(declaration)),
     "type_id" -> Str(semanticTypeId(declarationType(declaration), declarations)),
-    "pointer_depth" -> Num(pointerDepth(declarationType(declaration)))
+    "pointer_depth" -> Num(pointerDepth(declarationType(declaration))),
+    "location" -> occurrence
+      .map(identifier =>
+        location(sourceFile, identifier.lineNumber.getOrElse(1), identifier.columnNumber)
+      )
+      .getOrElse(Null)
+  )
+
+def usedSymbols(
+  value: Expression,
+  parameters: List[MethodParameterIn],
+  locals: List[Local],
+  declarations: List[TypeDecl],
+  sourceFile: String
+): List[Obj] =
+  usedIdentifiers(value)
+    .map(identifier => (identifier, declarationFor(identifier, parameters, locals)))
+    .distinctBy { case (_, declaration) => declaration.id }
+    .map { case (identifier, declaration) =>
+      symbol(declaration, declarations, Some(identifier), sourceFile)
+    }
+
+def definedSymbols(
+  value: Expression,
+  parameters: List[MethodParameterIn],
+  locals: List[Local],
+  declarations: List[TypeDecl],
+  sourceFile: String
+): List[Obj] =
+  definedIdentifiers(value).map(identifier =>
+    symbol(
+      declarationFor(identifier, parameters, locals),
+      declarations,
+      Some(identifier),
+      sourceFile
+    )
   )
 
 def fieldTypeId(typeName: String, declarations: List[TypeDecl]): String =
@@ -196,16 +236,6 @@ def expression(
   case other => fail(s"unsupported expression '${other.code}' (${other.label})")
 }
 
-def usedDeclarations(
-  value: Expression,
-  parameters: List[MethodParameterIn],
-  locals: List[Local]
-): List[StoredNode] = {
-  usedIdentifiers(value)
-    .map(identifier => declarationFor(identifier, parameters, locals))
-    .distinctBy(_.id)
-}
-
 def usedIdentifiers(value: Expression): List[Identifier] = {
   val assignmentDestination = value match {
     case call: Call if call.name == "<operator>.assignment" => call.argument.headOption.map(_.id)
@@ -235,14 +265,6 @@ def readFields(value: Expression): List[Call] = {
   value.ast.isCall.nameExact("<operator>.indirectFieldAccess").l
     .filterNot(field => writtenIds.contains(field.id))
 }
-
-def definedDeclarations(
-  value: Expression,
-  parameters: List[MethodParameterIn],
-  locals: List[Local]
-): List[StoredNode] =
-  definedIdentifiers(value)
-    .map(identifier => declarationFor(identifier, parameters, locals))
 
 def fieldAccesses(
   value: Expression,
@@ -372,10 +394,10 @@ def node(
     "type_id" -> Str(resultType),
     "location" -> location(sourceFile, line, value.columnNumber),
     "definitions" -> Arr.from(
-      definedDeclarations(value, parameters, locals).map(value => symbol(value, declarations))
+      definedSymbols(value, parameters, locals, declarations, sourceFile)
     ),
     "uses" -> Arr.from(
-      usedDeclarations(value, parameters, locals).map(value => symbol(value, declarations))
+      usedSymbols(value, parameters, locals, declarations, sourceFile)
     ),
     "field_accesses" -> Arr.from(fieldAccesses(value, parameters, locals, declarations)),
     "expression" -> (if (
@@ -408,7 +430,7 @@ def localNode(
     local.lineNumber.getOrElse(1),
     local.columnNumber
   ),
-  "definitions" -> Arr(symbol(local, declarations)),
+  "definitions" -> Arr(symbol(local, declarations, None, sourceFile)),
   "uses" -> Arr(),
   "field_accesses" -> Arr(),
   "expression" -> Null,

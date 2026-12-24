@@ -77,7 +77,8 @@ public record CpgNode(
             String declarationId,
             String name,
             String typeId,
-            int pointerDepth) {
+            int pointerDepth,
+            SourceLocation location) {
 
         public Symbol {
             requireText(id, "symbol id");
@@ -87,6 +88,30 @@ public record CpgNode(
             if (pointerDepth < 0) {
                 throw new IllegalArgumentException("symbol pointer depth must not be negative");
             }
+        }
+
+        public Symbol(
+                String id,
+                String declarationId,
+                String name,
+                String typeId,
+                int pointerDepth) {
+            this(id, declarationId, name, typeId, pointerDepth, null);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Symbol symbol
+                    && pointerDepth == symbol.pointerDepth
+                    && id.equals(symbol.id)
+                    && declarationId.equals(symbol.declarationId)
+                    && name.equals(symbol.name)
+                    && typeId.equals(symbol.typeId);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(id, declarationId, name, typeId, pointerDepth);
         }
     }
 

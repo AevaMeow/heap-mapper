@@ -568,7 +568,7 @@ class JoernIntegrationSpec extends Specification {
         translated.document().targetFunction() == "inspect"
         translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
-            new PathOperation.Declare("second", new PointerValue.UninitializedPtr()),
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Constraint("second != NULL"),
             new PathOperation.Constraint("second.value == 42"),
@@ -746,7 +746,7 @@ class JoernIntegrationSpec extends Specification {
         and:
         translated.document().operations() == [
             new PathOperation.Constraint("head != NULL"),
-            new PathOperation.Declare("second", new PointerValue.UninitializedPtr()),
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
             new PathOperation.Assign("second", "head.next"),
             new PathOperation.Constraint("second != NULL"),
             new PathOperation.Constraint("second.value == 42"),
@@ -777,7 +777,7 @@ class JoernIntegrationSpec extends Specification {
         declaration.code() == "second = head->next"
         declaration.location() == translated.provenance()[2].location()
         declaration.explanation() ==
-            "declaration of local pointer 'second' before ${path.elements()[1].nodeId()}"
+            "declaration of local pointer 'second' before ${path.elements()[1].nodeId()}, initialized by it"
         translated.provenance()*.explanation().findAll {
             it.startsWith("declaration of local pointer")
         } == [declaration.explanation()]

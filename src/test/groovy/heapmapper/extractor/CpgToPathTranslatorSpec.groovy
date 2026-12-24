@@ -252,6 +252,182 @@ class CpgToPathTranslatorSpec extends Specification {
         ]
     }
 
+    def "a local pointer initialized by #description at its declaration is not declared uninitialized"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def assignment = pointerAssignment("assign", 10, SECOND, initializer, [HEAD], [],
+            true, true)
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, assignment, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
+            new PathOperation.Assign("second", rhs),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()[1].cpgNodeIds() == [SECOND.declarationId(), assignment.nodeId()]
+        translated.provenance()[1].explanation() ==
+            "declaration of local pointer 'second' before ${assignment.nodeId()}".toString() +
+                ", initialized by it"
+        translated.provenance()[1].location() == translated.provenance()[2].location()
+
+        where:
+        description        | initializer          | rhs
+        "the entry pointer" | ref(HEAD)            | "head"
+        "a pointer field"   | field(HEAD, "next")  | "head.next"
+    }
+
+    def "a declaration initialized by #description starts NULL and a later assignment replaces it"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def initialization = pointerAssignment("init", 10, SECOND, initializer, [], [],
+            true, true)
+        def assignment = pointerAssignment("assign", 11, SECOND, ref(HEAD), [HEAD], [])
+        def target = target("target", 12, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, initialization, assignment, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.NullPtr()),
+            new PathOperation.Assign("second", "NULL"),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Deref("second.value")
+        ]
+        translated.provenance()[1].explanation().endsWith(", initialized with NULL by it")
+
+        where:
+        description               | initializer
+        "an explicit NULL"         | new CpgExpression.NullLiteral()
+        "the integer zero literal" | new CpgExpression.IntegerLiteral(0)
+    }
+
+    def "a declaration is uninitialized wherever the following assignment is written, unless an initializer exists"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        def translated = translate([guard, assignment, target], declarations)
+
+        then:
+        translated.document().operations()[1] == new PathOperation.Declare("second", initial)
+
+        where:
+        declarations                                                    | initial
+        [(SECOND.id()): declared(9)]                                    | UNINITIALIZED
+        [(SECOND.id()): declared(10)]                                   | UNINITIALIZED
+        [(SECOND.id()): declared(9, true)]                              | new PointerValue.UnknownPtr()
+    }
+
+    def "two initializers on one line are each recognized by the position of their own destination"() {
+        given:
+        def first = pointerAssignment("first", 10, SECOND, field(HEAD, "next"), [HEAD], [],
+            true, true)
+        def second = pointerAssignment("second", 10, THIRD, ref(SECOND), [SECOND],
+            [first.nodeId()], true, true)
+        def target = target("target", 11, field(THIRD, "value"), [THIRD],
+            [second.nodeId()], [])
+
+        when:
+        def translated = translate([first, second, target])
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
+            new PathOperation.Assign("second", "head.next"),
+            new PathOperation.Declare("third", new PointerValue.UnknownPtr()),
+            new PathOperation.Assign("third", "second"),
+            new PathOperation.Deref("third.value")
+        ]
+    }
+
+    def "a NULL initializer read before any assignment is undetermined because static storage is invisible"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def initialization = pointerAssignment("init", 10, SECOND,
+            new CpgExpression.NullLiteral(), [], [], true, true)
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [initialization.nodeId()], [guard.nodeId()])
+
+        when:
+        translate([guard, initialization, target])
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.nodeId() == target.nodeId()
+        error.message.contains("initialized with NULL at its declaration and read before any assignment")
+        error.message.contains("static storage")
+    }
+
+    def "a declaration #condition is an undetermined declaration state"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def assignment = pointerAssignment("assign", 10, SECOND, field(HEAD, "next"), [HEAD], [],
+            located)
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+
+        when:
+        translate([guard, assignment, target], declarations)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.message.contains(fragment)
+
+        where:
+        condition                               | located | declarations              | fragment
+        "that is not in the slice"              | true    | [:]                       | "declaration of pointer ${SECOND.id()} is not in the slice"
+        "whose assignment has no position"      | false   | [(SECOND.id()): declared(9)] | "does not locate the assignment to pointer ${SECOND.id()}"
+    }
+
+    def "a local pointer #condition on the path is reported as #reason"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def read = predicate("read", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD],
+            [], [guard.nodeId(), read.nodeId()])
+
+        when:
+        translate([guard, read, target], declarations)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.valueOf(reason)
+        error.message.contains(fragment)
+
+        where:
+        condition                                    | declarations             | reason                       | fragment
+        "declared in the slice but never assigned"   | [(SECOND.id()): declared(9)] | "UNDETERMINED_DECLARATION_STATE" | "is read without any assignment on the path"
+        "not a declared local and never assigned"    | [:]                      | "UNRESOLVED_ALIAS"            | "path references additional undefined pointer symbol"
+    }
+
     def "rejects a use that depends on an obsolete definition"() {
         given:
         def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])
@@ -921,7 +1097,8 @@ class CpgToPathTranslatorSpec extends Specification {
             CpgNode.CallKind.OTHER, [])
         def allocation = element("alloc", CpgPathElement.Kind.ALLOCATION,
             CpgPathElement.Category.RUNTIME_EVENT, 10, null, badCall,
-            [SECOND], [], [], UNCONDITIONAL, [], [])
+            [occurrence(SECOND, new SourceLocation(FILE, 10, 1))], [], [],
+            UNCONDITIONAL, [], [])
         def target = target("target", 11, field(HEAD, "value"), [HEAD], [], [])
 
         when:
@@ -1014,11 +1191,15 @@ class CpgToPathTranslatorSpec extends Specification {
         mapping.numericValues().values()*.values().flatten() == [7]
     }
 
-    private static ExtractedPath translate(List<CpgPathElement> elements) {
-        new CpgToPathTranslator().translate(path(elements), structure(), HEAD.id())
+    private static ExtractedPath translate(
+            List<CpgPathElement> elements,
+            Map<String, ExtractedCpgPath.Declaration> declarations = null) {
+        new CpgToPathTranslator().translate(path(elements, declarations), structure(), HEAD.id())
     }
 
-    private static ExtractedCpgPath path(List<CpgPathElement> elements) {
+    private static ExtractedCpgPath path(
+            List<CpgPathElement> elements,
+            Map<String, ExtractedCpgPath.Declaration> declarations = null) {
         def target = elements.last()
         def point = new TargetPoint("inspect", target.provenance().location())
         def byId = elements.collectEntries { [(it.nodeId()): it] }
@@ -1045,7 +1226,29 @@ class CpgToPathTranslatorSpec extends Specification {
                     predicateId, controlled.nodeId(), predicate.branchPolarity())
             }
         }
-        new ExtractedCpgPath(point, target, elements, data, control)
+        new ExtractedCpgPath(point, target, elements, data, control,
+                declarations == null ? declarationOnAnEarlierLine(elements) : declarations)
+    }
+
+    private static Map<String, ExtractedCpgPath.Declaration> declarationOnAnEarlierLine(
+            List<CpgPathElement> elements) {
+        def declarations = [:]
+        elements.collectMany { it.definitions() }.unique().findAll {
+            it.pointerDepth() > 0 && it.id() != HEAD.id()
+        }.each { symbol ->
+            def first = elements.find { it.definitions().contains(symbol) }
+            declarations[symbol.id()] = declared(first.provenance().location().line() - 1)
+        }
+        declarations
+    }
+
+    private static ExtractedCpgPath.Declaration declared(int line, boolean initialized = false) {
+        new ExtractedCpgPath.Declaration(new SourceLocation(FILE, Math.max(1, line), 1), initialized)
+    }
+
+    private static CpgNode.Symbol occurrence(CpgNode.Symbol symbol, SourceLocation location) {
+        new CpgNode.Symbol(symbol.id(), symbol.declarationId(), symbol.name(), symbol.typeId(),
+                symbol.pointerDepth(), location)
     }
 
     private static StructureModel structure() {
@@ -1074,12 +1277,15 @@ class CpgToPathTranslatorSpec extends Specification {
         CpgNode.Symbol destination,
         CpgExpression source,
         List<CpgNode.Symbol> uses,
-        List<String> dependencies
+        List<String> dependencies,
+        boolean located = true,
+        boolean initializer = false
     ) {
+        def position = located ? new SourceLocation(FILE, line, initializer ? 2 : 1) : null
         element(id, CpgPathElement.Kind.POINTER_ASSIGNMENT,
             CpgPathElement.Category.RUNTIME_EVENT, line,
             binary(CpgExpression.BinaryOperator.ASSIGN, ref(destination), source), null,
-            [destination], uses, fieldAccesses(source, CpgNode.AccessKind.READ),
+            [occurrence(destination, position)], uses, fieldAccesses(source, CpgNode.AccessKind.READ),
             UNCONDITIONAL, dependencies, [])
     }
 
@@ -1121,7 +1327,8 @@ class CpgToPathTranslatorSpec extends Specification {
         element(id, CpgPathElement.Kind.ALLOCATION,
             CpgPathElement.Category.RUNTIME_EVENT, line, null,
             new CpgNode.Call(name, name, CpgNode.CallKind.MALLOC, []),
-            [destination], [], [], UNCONDITIONAL, [], [])
+            [occurrence(destination, new SourceLocation(FILE, line, 1))], [], [],
+            UNCONDITIONAL, [], [])
     }
 
     private static CpgPathElement deallocation(

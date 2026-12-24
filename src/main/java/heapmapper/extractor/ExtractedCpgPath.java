@@ -1,9 +1,13 @@
 package heapmapper.extractor;
 
+import heapmapper.cpg.CpgNode;
+import heapmapper.cpg.SourceLocation;
 import heapmapper.cpg.TargetPoint;
 
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** A frontend-neutral, ordered CPG path that has not been translated to PathOperation. */
@@ -12,7 +16,8 @@ public record ExtractedCpgPath(
         CpgPathElement targetNode,
         List<CpgPathElement> elements,
         List<DataDependency> dataDependencies,
-        List<ControlDependency> controlDependencies) {
+        List<ControlDependency> controlDependencies,
+        Map<String, Declaration> declarations) {
 
     public ExtractedCpgPath {
         Objects.requireNonNull(target, "extracted path target");
@@ -22,6 +27,12 @@ public record ExtractedCpgPath(
                 Objects.requireNonNull(dataDependencies, "extracted data dependencies"));
         controlDependencies = List.copyOf(
                 Objects.requireNonNull(controlDependencies, "extracted control dependencies"));
+        var copy = new LinkedHashMap<String, Declaration>();
+        Objects.requireNonNull(declarations, "extracted declarations").forEach((symbolId, declaration) -> {
+            requireText(symbolId, "declared symbol id");
+            copy.put(symbolId, Objects.requireNonNull(declaration, "symbol declaration"));
+        });
+        declarations = Map.copyOf(copy);
         if (elements.isEmpty() || elements.getLast() != targetNode) {
             throw new IllegalArgumentException("target node must be the final path element");
         }
@@ -34,6 +45,30 @@ public record ExtractedCpgPath(
                 throw new IllegalArgumentException(
                         "duplicate extracted path element: " + element.nodeId());
             }
+        }
+    }
+
+    public ExtractedCpgPath(
+            TargetPoint target,
+            CpgPathElement targetNode,
+            List<CpgPathElement> elements,
+            List<DataDependency> dataDependencies,
+            List<ControlDependency> controlDependencies) {
+        this(target, targetNode, elements, dataDependencies, controlDependencies, Map.of());
+    }
+
+    public record Declaration(SourceLocation location, boolean initialized) {
+
+        public Declaration {
+            Objects.requireNonNull(location, "declaration location");
+        }
+
+        public static boolean located(CpgNode.Symbol defined, SourceLocation definition) {
+            return defined != null && defined.location() != null && definition != null;
+        }
+
+        public static boolean initializes(CpgNode.Symbol defined, SourceLocation definition) {
+            return located(defined, definition) && !defined.location().equals(definition);
         }
     }
 

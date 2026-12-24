@@ -3,7 +3,9 @@ package heapmapper.generator;
 import heapmapper.extractor.ExtractedPath;
 import heapmapper.extractor.OperationPhase;
 import heapmapper.model.FieldModel;
+import heapmapper.model.LifetimeState;
 import heapmapper.model.MappingResult;
+import heapmapper.model.MemoryObject;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
@@ -111,7 +113,7 @@ public final class GeneratedTestDataValidator {
                 || new HashSet<>(metadata.witnessPseudoAddresses().values()).size()
                         != metadata.witnessPseudoAddresses().size()
                 || !new HashSet<>(metadata.witnessPseudoAddresses().values())
-                        .equals(mapping.inputAddresses())) {
+                        .equals(mapping.inputStructure().keySet())) {
             throw invalid(Reason.INCONSISTENT_OBJECT_IDENTITY,
                     "logical object identities do not map one-to-one to input addresses",
                     null, null);
@@ -127,8 +129,8 @@ public final class GeneratedTestDataValidator {
             ExtractedPath path,
             MappingResult mapping,
             Map<String, GeneratedTestData.HeapObject> objects) {
-        var variables = new LinkedHashMap<String, GeneratedTestData.PointerValue>();
-        variables.put(data.rootVariable(), data.root());
+        var variables = new ReplayVariables();
+        variables.define(data.rootVariable(), data.root());
         var freed = new HashSet<String>();
         var stores = new FieldStores();
         ReplayViolation observed = null;
@@ -144,7 +146,7 @@ public final class GeneratedTestDataValidator {
                             GeneratedTestData.PointerValue value = evaluatePointer(
                                     parseTerm(rhs), true, variables, freed, objects, stores,
                                     data, path, index);
-                            variables.put(lhs, value);
+                            variables.define(lhs, value);
                         } else {
                             storeField(lhs, rhs, variables, freed, objects, stores, data,
                                     path, index);
@@ -157,13 +159,8 @@ public final class GeneratedTestDataValidator {
                     case PathOperation.Malloc ignored -> throw unsupported(
                             Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
                             "validator cannot replay runtime allocation", path, index);
-                    case PathOperation.Declare(var variable, var initial) -> {
-                        if (initial instanceof PointerValue.NullPtr) {
-                            variables.put(variable, new GeneratedTestData.NullPointer(BACKEND_WITNESS));
-                        } else {
-                            variables.remove(variable);
-                        }
-                    }
+                    case PathOperation.Declare(var variable, var initial) ->
+                            variables.declare(variable, initial);
                 }
             } catch (ReplayViolation violation) {
                 observed = violation;
@@ -199,8 +196,9 @@ public final class GeneratedTestDataValidator {
             ExtractedPath path) {
         for (Map.Entry<String, Integer> entry
                 : data.metadata().witnessPseudoAddresses().entrySet()) {
-            String expected = freed.contains(entry.getKey()) ? "freed" : "allocated";
-            if (!expected.equals(mapping.nodeStates().get(entry.getValue()))) {
+            MemoryObject object = mapping.object(entry.getValue());
+            if (object == null || freed.contains(entry.getKey())
+                    != (object.lifetime() == LifetimeState.EXPIRED)) {
                 throw invalid(Reason.BACKEND_RESULT_MISMATCH,
                         "terminal object lifetime differs from concrete replay for "
                                 + entry.getKey(), path, null);
@@ -211,7 +209,7 @@ public final class GeneratedTestDataValidator {
     private static void storeField(
             String lhs,
             String rhs,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             FieldStores stores,
@@ -256,7 +254,7 @@ public final class GeneratedTestDataValidator {
 
     private static void evaluateConstraint(
             String expression,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             FieldStores stores,
@@ -313,7 +311,7 @@ public final class GeneratedTestDataValidator {
     private static GeneratedTestData.PointerValue evaluatePointer(
             Term term,
             boolean required,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             FieldStores stores,
@@ -343,7 +341,7 @@ public final class GeneratedTestDataValidator {
 
     private static GeneratedTestData.ScalarValue evaluateScalar(
             FieldTerm term,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             FieldStores stores,
@@ -358,7 +356,7 @@ public final class GeneratedTestDataValidator {
 
     private static GeneratedTestData.HeapObject requireLiveObject(
             String variable,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             ExtractedPath path,
@@ -384,7 +382,7 @@ public final class GeneratedTestDataValidator {
 
     private static void free(
             String variable,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             ExtractedPath path,
             int index) {
@@ -400,7 +398,7 @@ public final class GeneratedTestDataValidator {
 
     private static void dereference(
             String expression,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             Set<String> freed,
             Map<String, GeneratedTestData.HeapObject> objects,
             GeneratedTestData data,
@@ -418,10 +416,14 @@ public final class GeneratedTestDataValidator {
     private static GeneratedTestData.PointerValue variableValue(
             String name,
             String role,
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             ExtractedPath path,
             int index) {
-        GeneratedTestData.PointerValue value = variables.get(name);
+        if (variables.isUninitialized(name)) {
+            throw unsupported(Reason.UNSUPPORTED_POINTER_STATE,
+                    role + " is an uninitialized pointer: " + name, path, index);
+        }
+        GeneratedTestData.PointerValue value = variables.value(name);
         if (value == null) {
             throw invalid(Reason.MISSING_POINTER_RELATION,
                     role + " has no concrete pointer value: " + name, path, index);
@@ -430,28 +432,38 @@ public final class GeneratedTestDataValidator {
     }
 
     private static void validateEnvironment(
-            Map<String, GeneratedTestData.PointerValue> variables,
+            ReplayVariables variables,
             GeneratedTestData data,
             MappingResult mapping,
             ExtractedPath path) {
         var addressToObject = new HashMap<Integer, String>();
         data.metadata().witnessPseudoAddresses().forEach(
                 (objectId, address) -> addressToObject.put(address, objectId));
-        if (!variables.keySet().equals(mapping.env().keySet())) {
+        var concrete = new HashSet<String>();
+        mapping.variables().forEach((name, value) -> {
+            if (value instanceof PointerValue.NullPtr || value instanceof PointerValue.KnownPtr) {
+                concrete.add(name);
+            }
+        });
+        if (!variables.names().equals(concrete)) {
             throw invalid(Reason.BACKEND_RESULT_MISMATCH,
                     "concrete replay variables differ from backend environment", path, null);
         }
-        for (Map.Entry<String, Integer> entry : mapping.env().entrySet()) {
-            GeneratedTestData.PointerValue actual = variables.get(entry.getKey());
-            Integer address = entry.getValue();
-            boolean matches = address == null
-                    ? actual instanceof GeneratedTestData.NullPointer
-                    : actual instanceof GeneratedTestData.ObjectReference reference
-                            && Objects.equals(reference.objectId(), addressToObject.get(address));
+        for (Map.Entry<String, PointerValue> entry : mapping.variables().entrySet()) {
+            String name = entry.getKey();
+            GeneratedTestData.PointerValue actual = variables.value(name);
+            boolean matches;
+            if (entry.getValue() instanceof PointerValue.NullPtr) {
+                matches = actual instanceof GeneratedTestData.NullPointer;
+            } else if (entry.getValue() instanceof PointerValue.KnownPtr known) {
+                matches = actual instanceof GeneratedTestData.ObjectReference reference
+                        && Objects.equals(reference.objectId(), addressToObject.get(known.address()));
+            } else {
+                matches = actual == null;
+            }
             if (!matches) {
                 throw invalid(Reason.INCONSISTENT_OBJECT_IDENTITY,
-                        "concrete variable identity differs from backend for " + entry.getKey(),
-                        path, null);
+                        "concrete variable identity differs from backend for " + name, path, null);
             }
         }
     }
@@ -544,6 +556,41 @@ public final class GeneratedTestDataValidator {
     private record VarTerm(String name) implements Term {}
 
     private record FieldTerm(String base, String field) implements Term {}
+
+    private static final class ReplayVariables {
+        private final Map<String, GeneratedTestData.PointerValue> values = new LinkedHashMap<>();
+        private final Set<String> uninitialized = new HashSet<>();
+
+        private void define(String name, GeneratedTestData.PointerValue value) {
+            values.put(name, value);
+            uninitialized.remove(name);
+        }
+
+        private void declare(String name, PointerValue initial) {
+            if (initial instanceof PointerValue.NullPtr) {
+                define(name, new GeneratedTestData.NullPointer(BACKEND_WITNESS));
+                return;
+            }
+            values.remove(name);
+            if (initial instanceof PointerValue.UninitializedPtr) {
+                uninitialized.add(name);
+            } else {
+                uninitialized.remove(name);
+            }
+        }
+
+        private GeneratedTestData.PointerValue value(String name) {
+            return values.get(name);
+        }
+
+        private boolean isUninitialized(String name) {
+            return uninitialized.contains(name);
+        }
+
+        private Set<String> names() {
+            return values.keySet();
+        }
+    }
 
     private static final class FieldStores {
         private final Map<String, Map<String, GeneratedTestData.PointerValue>> pointers =

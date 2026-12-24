@@ -194,6 +194,41 @@ class CpgSliceJsonReaderSpec extends Specification {
         type.fields()[1].referencedTypeId() == "type:Artifact"
     }
 
+    def "reads the optional position of a symbol occurrence without making it part of the symbol identity"() {
+        given:
+        def root = JSON.readTree(minimalSlice())
+        root.withArray("nodes")[0].withArray("uses")[0]
+            .put("location", JSON.readTree('{"file": "cell.c", "line": 7, "column": 15}'))
+
+        when:
+        def slice = CpgSliceJsonReader.parse(root)
+        def plain = CpgSliceJsonReader.readString(minimalSlice())
+
+        then:
+        def located = slice.nodes()[0].uses()[0]
+        located.location() == new SourceLocation("cell.c", 7, 15)
+        located == plain.nodes()[0].uses()[0]
+        located.hashCode() == plain.nodes()[0].uses()[0].hashCode()
+        plain.nodes()[0].uses()[0].location() == null
+        located.toString().contains("line=7")
+    }
+
+    def "a symbol position without a column is read as a position with no column"() {
+        given:
+        def root = JSON.readTree(minimalSlice())
+        root.withArray("nodes")[0].withArray("uses")[0]
+            .put("location", JSON.readTree('{"file": "cell.c", "line": 7}'))
+
+        when:
+        def slice = CpgSliceJsonReader.parse(root)
+
+        then:
+        def located = slice.nodes()[0].uses()[0].location()
+        located == new SourceLocation("cell.c", 7, null)
+        located.line() == 7
+        located.column() == null
+    }
+
     def "requires provenance to align with normalized operations"() {
         given:
         def document = new PathDocument(

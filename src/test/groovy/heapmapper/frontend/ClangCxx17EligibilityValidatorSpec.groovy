@@ -67,6 +67,18 @@ class ClangCxx17EligibilityValidatorSpec extends Specification {
         "uses_free"              | Cxx17EligibilityValidator.Reason.C_FREE_UNSUPPORTED
         "constructs_object"      | Cxx17EligibilityValidator.Reason.CXX_OBJECT_CONSTRUCTION_UNSUPPORTED
         "local_reference"        | Cxx17EligibilityValidator.Reason.REFERENCE_UNSUPPORTED
+        "static_local_target"    | Cxx17EligibilityValidator.Reason.STATIC_LOCAL_UNSUPPORTED
+    }
+
+    def "accepts automatic local pointers and names the rejected static local"() {
+        expect:
+        translationUnit.target("automatic_local_target") instanceof Cxx17EligibilityValidator.Eligible
+
+        when:
+        def result = translationUnit.target("static_local_target")
+
+        then:
+        ((Cxx17EligibilityValidator.Unsupported) result).diagnostic().contains("static local 'saved'")
     }
 
     def "reports invalid C++ syntax as unsupported rather than a technical failure"() {

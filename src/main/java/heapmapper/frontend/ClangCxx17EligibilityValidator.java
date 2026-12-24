@@ -458,6 +458,12 @@ public final class ClangCxx17EligibilityValidator implements Cxx17EligibilityVal
                                     + kind + "'");
                 }
                 if ("VarDecl".equals(kind)) {
+                    if ("static".equals(text(node, "storageClass"))) {
+                        return unsupported(Reason.STATIC_LOCAL_UNSUPPORTED,
+                                "target function declares static local '"
+                                        + text(node, "name") + "'; a static local keeps its"
+                                        + " value between calls, which is not modelled");
+                    }
                     String type = qualifiedType(node);
                     if (isReference(type)) {
                         return unsupported(Reason.REFERENCE_UNSUPPORTED,

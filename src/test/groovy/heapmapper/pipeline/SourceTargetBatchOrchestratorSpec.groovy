@@ -471,6 +471,43 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
         batched.artifacts().mappingResult().status() == manual.mapping().status()
     }
 
+    def "maps the generation outcome #generation to the pipeline status #expected"() {
+        expect:
+        SourceTargetBatchOrchestrator.status(generation) == expected
+
+        where:
+        generation                                                | expected
+        TestDataGenerationResult.Status.UNSAT                     | Status.UNSAT
+        TestDataGenerationResult.Status.UNSUPPORTED_SEMANTICS     | Status.UNSUPPORTED
+        TestDataGenerationResult.Status.MISSING_WITNESS           | Status.UNSUPPORTED
+        TestDataGenerationResult.Status.INCOMPLETE_INITIAL_STATE  | Status.UNSUPPORTED
+        TestDataGenerationResult.Status.INVALID_WITNESS           | Status.TECHNICAL_FAILURE
+    }
+
+    def "SUCCESS is not a generation failure outcome"() {
+        when:
+        SourceTargetBatchOrchestrator.status(TestDataGenerationResult.Status.SUCCESS)
+
+        then:
+        thrown(IllegalStateException)
+    }
+
+    def "a witness that cannot reach the target is insufficient input information, not a technical failure"() {
+        given:
+        def slice = earlyViolationSlice(12)
+
+        when:
+        def result = orchestrator.process(batch(success(slice))).entries().first()
+
+        then:
+        result.status() == Status.UNSUPPORTED
+        result.lastSuccessfulStage() == Stage.TRANSLATION
+        result.failedStage() == Stage.GENERATION
+        result.reasonCode() == "INCOMPLETE_INITIAL_STATE"
+        result.diagnostic().contains("terminates before the selected target operation")
+        result.artifacts().complete() == false
+    }
+
     def "rejects a result whose stage does not match its artifact prefix"() {
         when:
         new SourceTargetBatchResult.TargetResult(
@@ -591,6 +628,21 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
         ], [
             new CpgMethod.Parameter("parameter:NULL", "NULL", TYPE, 1, 0,
                 new SourceLocation(FILE, 5, 14))
+        ])
+    }
+
+    private static CpgSlice earlyViolationSlice(int targetLine) {
+        def guard = controlNode("node:guard:${targetLine}", targetLine - 2,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(P), new CpgExpression.NullLiteral()), [P])
+        def read = node("node:read:${targetLine}", CpgNode.Kind.FIELD_READ, targetLine - 1,
+            field(P, "value"), [P])
+        def target = targetNode("node:target:${targetLine}", targetLine, field(P, "next"), [P])
+        slice(target, [guard, read, target], [
+            cfg(guard, read, TRUE),
+            cfg(read, target, CpgEdge.BranchPolarity.NONE),
+            control(guard, read, TRUE),
+            control(guard, target, TRUE)
         ])
     }
 

@@ -3,9 +3,9 @@ package heapmapper.generator;
 import heapmapper.extractor.ExtractedPath;
 import heapmapper.extractor.OperationPhase;
 import heapmapper.extractor.OperationProvenance;
-import heapmapper.model.FieldKey;
 import heapmapper.model.FieldModel;
 import heapmapper.model.MappingResult;
+import heapmapper.model.MemoryObject;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
 import heapmapper.model.ResultStatus;
@@ -43,13 +43,7 @@ public final class GeneratedTestDataBuilder {
         validateSupportedPath(path);
 
         String rootVariable = path.document().entryPointer();
-        if (!mapping.env().containsKey(rootVariable)) {
-            throw failure(Reason.UNRESOLVED_ENTRY_POINTER,
-                    "backend witness does not contain entry pointer " + rootVariable,
-                    path, null);
-        }
-
-        Integer rootAddress = mapping.env().get(rootVariable);
+        Integer rootAddress = rootAddress(mapping.variables().get(rootVariable), rootVariable, path);
         InputStructureValidator.validateEntryStructure(mapping, rootAddress);
         validateWitnessObjects(path, mapping);
         if (rootAddress == null) {
@@ -203,6 +197,22 @@ public final class GeneratedTestDataBuilder {
         }
     }
 
+    private static Integer rootAddress(
+            PointerValue root,
+            String rootVariable,
+            ExtractedPath path) {
+        if (root == null || root instanceof PointerValue.UnknownPtr) {
+            throw failure(Reason.UNRESOLVED_ENTRY_POINTER,
+                    "backend witness does not contain entry pointer " + rootVariable,
+                    path, null);
+        }
+        if (root instanceof PointerValue.UninitializedPtr) {
+            throw failure(Reason.UNSUPPORTED_POINTER_STATE,
+                    "entry pointer " + rootVariable + " is uninitialized", path, null);
+        }
+        return root instanceof PointerValue.NullPtr ? null : ((PointerValue.KnownPtr) root).address();
+    }
+
     private static LinkedHashMap<Integer, String> discoverObjects(
             int rootAddress,
             MappingResult mapping) {
@@ -212,10 +222,11 @@ public final class GeneratedTestDataBuilder {
         queue.add(rootAddress);
         while (!queue.isEmpty()) {
             int address = queue.removeFirst();
-            Map<String, Integer> fields = mapping.memory().get(address);
+            Map<String, PointerValue> links = mapping.inputStructure().get(address).pointerFields();
             for (FieldModel field : mapping.structure().pointerFields()) {
-                Integer target = fields.get(field.name());
-                if (target != null && !ids.containsKey(target)) {
+                if (!(links.get(field.name()) instanceof PointerValue.KnownPtr known)) continue;
+                int target = known.address();
+                if (!ids.containsKey(target)) {
                     ids.put(target, "object_" + (ids.size() + 1));
                     queue.addLast(target);
                 }
@@ -229,38 +240,38 @@ public final class GeneratedTestDataBuilder {
             String objectId,
             Map<Integer, String> objectIds,
             MappingResult mapping) {
+        MemoryObject state = mapping.inputStructure().get(address);
         var scalars = new LinkedHashMap<String, GeneratedTestData.ScalarValue>();
         for (FieldModel field : mapping.structure().integerFields()) {
-            FieldKey key = new FieldKey(address, field.name());
-            if (mapping.values().containsKey(key)) {
-                scalars.put(field.name(), new GeneratedTestData.ScalarValue(
-                        mapping.values().get(key), BACKEND_WITNESS));
-            } else {
-                scalars.put(field.name(), new GeneratedTestData.ScalarValue(
-                        0, UNCONSTRAINED_DEFAULT));
-            }
+            Integer witnessed = state.scalarFields().get(field.name());
+            scalars.put(field.name(), witnessed == null
+                    ? new GeneratedTestData.ScalarValue(0, UNCONSTRAINED_DEFAULT)
+                    : new GeneratedTestData.ScalarValue(witnessed, BACKEND_WITNESS));
         }
 
-        Map<String, Integer> witnessFields = mapping.memory().get(address);
         var pointers = new LinkedHashMap<String, GeneratedTestData.PointerValue>();
         for (FieldModel field : mapping.structure().pointerFields()) {
-            if (!witnessFields.containsKey(field.name())) {
+            PointerValue link = state.pointerFields().get(field.name());
+            if (link == null || link instanceof PointerValue.UnknownPtr) {
                 pointers.put(field.name(), new GeneratedTestData.NullPointer(
                         UNCONSTRAINED_DEFAULT));
-                continue;
-            }
-            Integer target = witnessFields.get(field.name());
-            if (target == null) {
+            } else if (link instanceof PointerValue.NullPtr) {
                 pointers.put(field.name(), new GeneratedTestData.NullPointer(BACKEND_WITNESS));
-            } else {
-                String targetId = objectIds.get(target);
+            } else if (link instanceof PointerValue.KnownPtr known) {
+                String targetId = objectIds.get(known.address());
                 if (targetId == null) {
                     throw new GeneratedTestDataException(
                             Reason.DANGLING_INPUT_REFERENCE,
-                            "pointer field references unmaterialized pseudo-address " + target);
+                            "pointer field references unmaterialized pseudo-address "
+                                    + known.address());
                 }
                 pointers.put(field.name(), new GeneratedTestData.ObjectReference(
                         targetId, BACKEND_WITNESS));
+            } else {
+                throw new GeneratedTestDataException(
+                        Reason.UNSUPPORTED_POINTER_STATE,
+                        "input structure object " + address + " field " + field.name()
+                                + " holds an uninitialized pointer");
             }
         }
         return new GeneratedTestData.HeapObject(
@@ -268,8 +279,7 @@ public final class GeneratedTestDataBuilder {
     }
 
     private static void validateWitnessObjects(ExtractedPath path, MappingResult mapping) {
-        if (!mapping.memory().keySet().equals(mapping.inputAddresses())
-                || !mapping.nodeStates().keySet().equals(mapping.inputAddresses())) {
+        if (!mapping.objects().keySet().equals(mapping.inputStructure().keySet())) {
             throw failure(Reason.UNRESOLVED_INPUT_ADDRESS,
                     "supported replay contains objects outside the input-address set",
                     path, null);
