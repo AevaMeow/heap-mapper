@@ -1,20 +1,24 @@
 package heapmapper;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import heapmapper.cpg.DeclarationFacts;
 import heapmapper.cpg.OperationCandidate;
 import heapmapper.cpg.TargetPoint;
 import heapmapper.execution.ControlArtifactExport;
 import heapmapper.execution.ExecutableStage;
 import heapmapper.frontend.JoernSessionMetrics;
 import heapmapper.frontend.JoernSourceFrontend;
+import heapmapper.frontend.JoernSourceSession;
 import heapmapper.frontend.SourceLanguage;
 import heapmapper.pipeline.SourceTargetBatchOrchestrator;
 import heapmapper.pipeline.SourceTargetBatchResult;
+import heapmapper.pipeline.SourceTargetBatchResult.Stage;
 import heapmapper.pipeline.SourceTargetExecutionOrchestrator;
 import heapmapper.pipeline.SourceTargetExecutionResult;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.io.PrintStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -54,7 +58,9 @@ final class AnalyzeSourceCommand {
 
                 List<TargetPoint> targets = List.copyOf(uniqueTargets);
                 var slices = session.analyzeAll(targets);
-                var preparation = new SourceTargetBatchOrchestrator().process(slices);
+                var preparation = new SourceTargetBatchOrchestrator(session::declarationFacts)
+                        .process(slices);
+                reportDeclarationFacts(System.err, preparation, session, options.source());
                 var export = options.outputDir() == null ? null : new ControlArtifactExport(
                         options.outputDir(), session.sourceDigest(options.source()), targets);
                 if (export != null) preparation.entries().forEach(export::recordPreparation);
@@ -287,6 +293,30 @@ final class AnalyzeSourceCommand {
 
     private static String enumName(Enum<?> value) {
         return value == null ? null : value.name();
+    }
+
+    static void reportDeclarationFacts(
+            PrintStream err,
+            SourceTargetBatchResult preparation,
+            JoernSourceSession session,
+            Path source) {
+        boolean requested = preparation.entries().stream().anyMatch(entry ->
+                entry.lastSuccessfulStage().ordinal() >= Stage.STRUCTURE_EXTRACTION.ordinal());
+        if (!requested) return;
+        String warning;
+        try {
+            warning = declarationFactsWarning(session.declarationFacts(source), source);
+        } catch (IOException | RuntimeException error) {
+            warning = error.getClass().getSimpleName() + ": " + error.getMessage();
+        }
+        if (warning != null) {
+            err.println("heap-mapper: declaration facts were not read: " + warning);
+        }
+    }
+
+    static String declarationFactsWarning(DeclarationFacts facts, Path source) {
+        if (!facts.technicalFailure()) return null;
+        return source.getFileName() + ": " + facts.status() + ": " + facts.diagnostic();
     }
 
     private static String compact(String diagnostic) {

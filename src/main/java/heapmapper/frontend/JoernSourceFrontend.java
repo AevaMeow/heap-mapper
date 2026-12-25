@@ -19,6 +19,7 @@ public final class JoernSourceFrontend
     private final Path joern;
     private final Duration timeout;
     private final Cxx17EligibilityValidator cxx17EligibilityValidator;
+    private final DeclarationReader declarationReader;
 
     public JoernSourceFrontend(Path joernCliDirectory) {
         this(
@@ -37,11 +38,22 @@ public final class JoernSourceFrontend
             Path joern,
             Duration timeout,
             Cxx17EligibilityValidator cxx17EligibilityValidator) {
+        this(joernParse, joern, timeout, cxx17EligibilityValidator, new ClangDeclarations());
+    }
+
+    public JoernSourceFrontend(
+            Path joernParse,
+            Path joern,
+            Duration timeout,
+            Cxx17EligibilityValidator cxx17EligibilityValidator,
+            DeclarationReader declarationReader) {
         this.joernParse = normalize(joernParse, "joern-parse executable");
         this.joern = normalize(joern, "joern executable");
         this.timeout = Objects.requireNonNull(timeout, "Joern process timeout");
         this.cxx17EligibilityValidator = Objects.requireNonNull(
                 cxx17EligibilityValidator, "C++17 eligibility validator");
+        this.declarationReader = Objects.requireNonNull(
+                declarationReader, "declaration reader");
         if (timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("Joern process timeout must be positive");
         }
@@ -57,13 +69,14 @@ public final class JoernSourceFrontend
         SourceLanguage.require(requestedSource, language);
         return JoernSourceSession.open(
                 List.of(requestedSource), language, joernParse, joern, timeout,
-                cxx17EligibilityValidator);
+                cxx17EligibilityValidator, declarationReader);
     }
 
     public JoernSourceSession openSession(List<Path> sources) throws IOException {
         SourceLanguage language = SourceLanguage.detect(sources);
         return JoernSourceSession.open(
-                sources, language, joernParse, joern, timeout, cxx17EligibilityValidator);
+                sources, language, joernParse, joern, timeout,
+                cxx17EligibilityValidator, declarationReader);
     }
 
     @Override

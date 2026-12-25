@@ -428,6 +428,130 @@ class CpgToPathTranslatorSpec extends Specification {
         "not a declared local and never assigned"    | [:]                      | "UNRESOLVED_ALIAS"            | "path references additional undefined pointer symbol"
     }
 
+    def "a NULL initializer read at once is #outcome for #storage storage"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def initialization = pointerAssignment("init", 10, SECOND, new CpgExpression.NullLiteral(),
+            [], [], true, true)
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [initialization.nodeId()], [guard.nodeId()])
+        def declarations = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), true, ExtractedCpgPath.Declaration.Storage.valueOf(storage))]
+
+        when:
+        def translated = translate([guard, initialization, target], declarations)
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.NullPtr()),
+            new PathOperation.Assign("second", "NULL"),
+            new PathOperation.Deref("second.value")
+        ]
+
+        where:
+        storage     | outcome
+        "AUTOMATIC" | "generated"
+    }
+
+    def "a NULL initializer read at once is undetermined for #storage storage because #reason"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def initialization = pointerAssignment("init", 10, SECOND, new CpgExpression.NullLiteral(),
+            [], [], true, true)
+        def target = target("target", 11, field(SECOND, "value"), [SECOND],
+            [initialization.nodeId()], [guard.nodeId()])
+        def declarations = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), true, ExtractedCpgPath.Declaration.Storage.valueOf(storage))]
+
+        when:
+        translate([guard, initialization, target], declarations)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.getMessage().contains(fragment)
+
+        where:
+        storage   | reason                                                    | fragment
+        "STATIC"  | "its value may come from an earlier call"                  | "is a static local and is read before a statement assignment"
+        "UNKNOWN" | "the slice does not show whether the storage is static"  | "the slice does not show whether it has static storage"
+    }
+
+    def "a static local pointer is declared unknown and is generated when an assignment precedes the read"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def initialization = pointerAssignment("init", 10, SECOND, new CpgExpression.NullLiteral(),
+            [], [], true, true)
+        def assignment = pointerAssignment("assign", 11, SECOND, ref(HEAD), [HEAD], [])
+        def read = target("target", 12, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId()])
+        def staticDeclaration = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), true, ExtractedCpgPath.Declaration.Storage.STATIC)]
+
+        when:
+        def translated = translate([guard, initialization, assignment, read], staticDeclaration)
+
+        then:
+        translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
+            new PathOperation.Assign("second", "NULL"),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Deref("second.value")
+        ]
+
+        when:
+        def statement = pointerAssignment("assign", 10, SECOND, ref(HEAD), [HEAD], [])
+        def plain = translate([guard, statement,
+                target("later", 11, field(SECOND, "value"), [SECOND], [statement.nodeId()], [guard.nodeId()])],
+                [(SECOND.id()): new ExtractedCpgPath.Declaration(declared(9).location(), false,
+                        ExtractedCpgPath.Declaration.Storage.STATIC)])
+
+        then:
+        plain.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("second", new PointerValue.UnknownPtr()),
+            new PathOperation.Assign("second", "head"),
+            new PathOperation.Deref("second.value")
+        ]
+        plain.provenance()[1].explanation() ==
+            "declaration of local pointer 'second' before ${statement.nodeId()}"
+    }
+
+    def "a local pointer with #storage storage read without any assignment is refused with #fragment"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def read = predicate("read", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        def target = target("target", 11, field(HEAD, "value"), [HEAD],
+            [], [guard.nodeId(), read.nodeId()])
+        def declarations = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), false, storage)]
+
+        when:
+        translate([guard, read, target], declarations)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.getMessage().contains(fragment)
+
+        where:
+        storage                                               | fragment
+        ExtractedCpgPath.Declaration.Storage.STATIC            | "is a static local and is read without any assignment"
+        ExtractedCpgPath.Declaration.Storage.UNKNOWN           | "is read without any assignment on the path; the slice does not show whether it is initialized"
+    }
+
     def "rejects a use that depends on an obsolete definition"() {
         given:
         def first = pointerAssignment("first", 10, SECOND, ref(HEAD), [HEAD], [])

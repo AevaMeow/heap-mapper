@@ -1,6 +1,7 @@
 package heapmapper.pipeline;
 
 import heapmapper.cpg.CpgSlice;
+import heapmapper.cpg.DeclarationFacts;
 import heapmapper.cpg.TargetPoint;
 import heapmapper.extractor.CpgPathExtractor;
 import heapmapper.extractor.CpgStructureExtractor;
@@ -23,6 +24,8 @@ import heapmapper.pipeline.SourceTargetBatchResult.Stage;
 import heapmapper.pipeline.SourceTargetBatchResult.Status;
 import heapmapper.pipeline.SourceTargetBatchResult.TargetResult;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Objects;
@@ -36,6 +39,15 @@ public final class SourceTargetBatchOrchestrator {
             new EntryPointerSymbolResolver();
     private final CpgToPathTranslator translator = new CpgToPathTranslator();
     private final GeneratedTestDataGenerator generator = new GeneratedTestDataGenerator();
+    private final DeclarationFactsSource declarationFacts;
+
+    public SourceTargetBatchOrchestrator() {
+        this(source -> DeclarationFacts.NONE);
+    }
+
+    public SourceTargetBatchOrchestrator(DeclarationFactsSource declarationFacts) {
+        this.declarationFacts = Objects.requireNonNull(declarationFacts, "declaration facts source");
+    }
 
     public SourceTargetBatchResult process(JoernSliceBatchResult batch) {
         Objects.requireNonNull(batch, "Joern slice batch result");
@@ -77,12 +89,16 @@ public final class SourceTargetBatchOrchestrator {
 
         ExtractedCpgPath extracted;
         try {
-            extracted = pathExtractor.extract(slice);
+            extracted = pathExtractor.extract(slice, declarationFacts(slice));
             artifacts = artifacts(slice, structure, extracted, null, null);
         } catch (UnsupportedCpgPathException unsupported) {
             return failure(target, Status.UNSUPPORTED, Stage.STRUCTURE_EXTRACTION,
                     Stage.PATH_EXTRACTION, unsupported.reasonCode(),
                     unsupported.getMessage(), artifacts, started);
+        } catch (IOException technical) {
+            return unexpected(target, Stage.STRUCTURE_EXTRACTION, Stage.PATH_EXTRACTION,
+                    new IllegalStateException("declaration facts could not be read: "
+                            + technical.getMessage(), technical), artifacts, started);
         } catch (RuntimeException technical) {
             return unexpected(target, Stage.STRUCTURE_EXTRACTION, Stage.PATH_EXTRACTION,
                     technical, artifacts, started);
@@ -172,6 +188,10 @@ public final class SourceTargetBatchOrchestrator {
                 : error.getClass().getSimpleName() + ": " + error.getMessage();
         return failure(target, Status.TECHNICAL_FAILURE, lastSuccessful, failed,
                 "UNEXPECTED_EXCEPTION", message, artifacts, started);
+    }
+
+    private DeclarationFacts declarationFacts(CpgSlice slice) throws IOException {
+        return declarationFacts.declarationFacts(Path.of(slice.method().location().file()));
     }
 
     static Status status(TestDataGenerationResult.Status generation) {

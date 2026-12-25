@@ -26,6 +26,7 @@ import spock.lang.Specification
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 
 import static heapmapper.extractor.OperationPhase.INITIAL_STATE_CONSTRAINT
 import static heapmapper.extractor.UnsupportedCpgTranslationException.Reason
@@ -187,7 +188,7 @@ class SourcePointerInitializationSpec extends Specification {
         generated(run, [first: 1, second: 2], 2)
     }
 
-    def "a static local pointer assigned before its first read is generated like an automatic one"() {
+    def "without Clang a static local pointer assigned before its first read is generated like an automatic one"() {
         given:
         def run = analyze("decl_static.c", "inspect_static_local", 18, 11)
 
@@ -205,10 +206,10 @@ class SourcePointerInitializationSpec extends Specification {
         generated(run, [cached: 2], 2)
     }
 
-    def "a #storage local pointer initialized with NULL and read before any assignment is undetermined, never a first-call NULL"() {
+    def "without Clang a #storage local pointer initialized with NULL and read before any assignment is undetermined, never a first-call NULL"() {
         given:
         def source = source(file)
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
         def target = new TargetPoint(function, new SourceLocation(source.toString(), 14, 15))
 
         when:
@@ -238,7 +239,7 @@ class SourcePointerInitializationSpec extends Specification {
     def "a conditionally initialized pointer has two control-flow paths to the target and stays unsupported"() {
         given:
         def source = source("decl_conditional.c")
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
 
         when:
         def entries
@@ -258,7 +259,7 @@ class SourcePointerInitializationSpec extends Specification {
     def "a local pointer read without any assignment on the path is undetermined, never assumed uninitialized or NULL"() {
         given:
         def source = source("decl_used_uninitialized.c")
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
 
         when:
         def entries
@@ -279,7 +280,7 @@ class SourcePointerInitializationSpec extends Specification {
     def "the declared state of a local pointer does not depend on the formatting of its declaration"() {
         given:
         def source = source("decl_formats.c")
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
 
         when:
         def states = [:]
@@ -312,7 +313,7 @@ class SourcePointerInitializationSpec extends Specification {
     def "a path that depends on a second pointer parameter is rejected before any declaration is translated"() {
         given:
         def source = source("decl_two_parameters.c")
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
 
         when:
         def entries
@@ -333,7 +334,7 @@ class SourcePointerInitializationSpec extends Specification {
     def "a C++ target with a static local pointer is rejected by the Clang eligibility gate"() {
         given:
         def source = source("static_local.cpp")
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
 
         when:
         def result = frontend.analyze(new SourceAnalysisRequest(source,
@@ -357,9 +358,16 @@ class SourcePointerInitializationSpec extends Specification {
                 : value instanceof PointerValue.UnknownPtr ? "UNKNOWN" : "UNINITIALIZED"
     }
 
+    private static JoernSourceFrontend joernOnlyFrontend() {
+        def joern = Path.of(System.getProperty("heapmapper.joern.cli"))
+        new JoernSourceFrontend(joern.resolve("joern-parse"), joern.resolve("joern"),
+                Duration.ofMinutes(5), new ClangCxx17EligibilityValidator(),
+                new ClangDeclarations("/nonexistent/clang", Duration.ofSeconds(30), 64L << 20))
+    }
+
     private Map<String, Object> analyze(String file, String function, int line, int column) {
         def source = source(file)
-        def frontend = new JoernSourceFrontend(Path.of(System.getProperty("heapmapper.joern.cli")))
+        def frontend = joernOnlyFrontend()
         try (def session = frontend.openSession(source)) {
             return analyze(session, source,
                     new TargetPoint(function, new SourceLocation(source.toString(), line, column)))

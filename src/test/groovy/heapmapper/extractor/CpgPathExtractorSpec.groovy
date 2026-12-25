@@ -1,6 +1,16 @@
 package heapmapper.extractor
 
 import heapmapper.cpg.CpgEdge
+import heapmapper.cpg.DeclarationFacts
+import heapmapper.cpg.DeclarationFacts.Declaration
+import heapmapper.cpg.DeclarationFacts.Kind
+import heapmapper.cpg.DeclarationFacts.Status
+import heapmapper.cpg.DeclarationFacts.Storage
+import heapmapper.cpg.DeclarationFacts
+import heapmapper.cpg.DeclarationFacts.Declaration
+import heapmapper.cpg.DeclarationFacts.Kind
+import heapmapper.cpg.DeclarationFacts.Status
+import heapmapper.cpg.DeclarationFacts.Storage
 import heapmapper.cpg.CpgExpression
 import heapmapper.cpg.CpgMethod
 import heapmapper.cpg.CpgNode
@@ -10,6 +20,10 @@ import heapmapper.cpg.CpgTypeDecl
 import heapmapper.cpg.SourceLocation
 import heapmapper.cpg.TargetPoint
 import spock.lang.Specification
+
+import java.time.Duration
+
+import java.time.Duration
 
 import static heapmapper.cpg.CpgEdge.BranchPolarity.FALSE
 import static heapmapper.cpg.CpgEdge.BranchPolarity.NONE
@@ -182,6 +196,65 @@ class CpgPathExtractorSpec extends Specification {
         and: "the five-argument construction of a path carries no declarations"
         new ExtractedCpgPath(new TargetPoint("inspect", target.location()), path.targetNode(),
                 path.elements(), path.dataDependencies(), path.controlDependencies()).declarations().isEmpty()
+    }
+
+    def "declaration facts #source are attached to the local of the slice"() {
+        given:
+        def local = local(X)
+        def assignment = assignment("assign", 10, X, field(P, "next"), [P])
+        def target = target("target", 11, field(X, "value"), [X])
+        def input = slice([local, assignment, target], [
+            cfg(assignment, target, NONE), data(assignment, target, X)
+        ], target)
+        def point = new TargetPoint("inspect", target.location())
+        def facts = new DeclarationFacts(Status.AVAILABLE, "test", "", Duration.ZERO, declarations)
+
+        when:
+        def path = new CpgPathExtractor().extract(input, point, facts)
+
+        then:
+        path.declarations()[X.id()] ==
+                new ExtractedCpgPath.Declaration(local.location(), initialized, ExtractedCpgPath.Declaration.Storage.valueOf(storage))
+
+        where:
+        source                                     | declarations                                                                                                   | initialized | storage
+        "of a static local"                        | [fact("inspect", "x", 9, Storage.STATIC, true, 9)]                                                              | true        | "STATIC"
+        "of an automatic local"                    | [fact("inspect", "x", 9, Storage.AUTOMATIC, false, 9)]                                                          | false       | "AUTOMATIC"
+        "found by the start line of a declaration" | [fact("inspect", "x", 10, Storage.STATIC, false, 9)]                                                            | false       | "STATIC"
+        "ambiguous for two locals on one line"     | [fact("inspect", "x", 9, Storage.STATIC, true, 9), fact("inspect", "x", 9, Storage.AUTOMATIC, false, 9)]        | false       | "UNKNOWN"
+        "of another function"                      | [fact("other", "x", 9, Storage.STATIC, true, 9)]                                                                | false       | "UNKNOWN"
+        "of an unsupported storage class"          | [fact("inspect", "x", 9, Storage.EXTERN, true, 9)]                                                              | true        | "UNKNOWN"
+        "of a parameter with the same name"        | [new Declaration("inspect", Kind.PARAMETER, "x", "Cell *", Storage.STATIC, true, 9, 1, 9, 1)]                  | false       | "UNKNOWN"
+    }
+
+    def "the initializer that the slice shows structurally is #structural when the declaration facts are #facts"() {
+        given:
+        def local = local(X)
+        def definition = node(id, CpgNode.Kind.ASSIGNMENT, 10,
+            binary(CpgExpression.BinaryOperator.ASSIGN, ref(X), field(P, "next")),
+            null, [occurrence(X, new SourceLocation(FILE, 10, column))], [P], fields(field(P, "next")))
+        def target = target("target", 11, field(X, "value"), [X])
+        def input = slice([local, definition, target], [
+            cfg(definition, target, NONE), data(definition, target, X)
+        ], target)
+        def point = new TargetPoint("inspect", target.location())
+        def source = facts == DeclarationFacts.NONE
+                ? (DeclarationFacts) facts
+                : new DeclarationFacts(Status.AVAILABLE, "test", "", Duration.ZERO,
+                        [fact("inspect", "x", 9, Storage.AUTOMATIC, witnessed, 9)])
+
+        expect:
+        new CpgPathExtractor().extract(input, point, source).declarations()[X.id()] ==
+                new ExtractedCpgPath.Declaration(local.location(), structural, ExtractedCpgPath.Declaration.Storage.valueOf(storage))
+
+        where:
+        facts                 | id      | column | witnessed | structural | storage
+        DeclarationFacts.NONE | "init"  | 11     | false     | true       | "UNKNOWN"
+        DeclarationFacts.NONE | "assign" | 1      | false     | false      | "UNKNOWN"
+        "available"           | "init"  | 11     | true      | true       | "AUTOMATIC"
+        "available"           | "assign" | 1      | false     | false      | "AUTOMATIC"
+        "available"           | "init"  | 11     | false     | false      | "AUTOMATIC"
+        "available"           | "assign" | 1      | true      | true       | "AUTOMATIC"
     }
 
     def "orders free before the target without treating it as initial state"() {
@@ -402,6 +475,11 @@ class CpgPathExtractorSpec extends Specification {
                 new CpgTypeDecl.Field("next", CpgTypeDecl.FieldKind.POINTER,
                     "${TYPE}:pointer:1", TYPE, 1, new SourceLocation(FILE, 3, 11))
             ])
+    }
+
+    private static Declaration fact(
+            String function, String name, int line, Storage storage, boolean initialized, int startLine) {
+        new Declaration(function, Kind.LOCAL, name, "Cell *", storage, initialized, line, 1, startLine, 1)
     }
 
     private static CpgNode.Symbol occurrence(CpgNode.Symbol symbol, SourceLocation location) {

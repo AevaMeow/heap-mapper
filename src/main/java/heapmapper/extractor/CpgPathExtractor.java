@@ -4,6 +4,7 @@ import heapmapper.cpg.CpgEdge;
 import heapmapper.cpg.CpgExpression;
 import heapmapper.cpg.CpgNode;
 import heapmapper.cpg.CpgSlice;
+import heapmapper.cpg.DeclarationFacts;
 import heapmapper.cpg.SourceLocation;
 import heapmapper.cpg.TargetPoint;
 
@@ -30,8 +31,20 @@ public final class CpgPathExtractor {
     }
 
     public ExtractedCpgPath extract(CpgSlice slice, TargetPoint requestedTarget) {
+        return extract(slice, requestedTarget, DeclarationFacts.NONE);
+    }
+
+    public ExtractedCpgPath extract(CpgSlice slice, DeclarationFacts declarationFacts) {
+        return extract(slice, slice.target().point(), declarationFacts);
+    }
+
+    public ExtractedCpgPath extract(
+            CpgSlice slice,
+            TargetPoint requestedTarget,
+            DeclarationFacts declarationFacts) {
         Objects.requireNonNull(slice, "CPG slice");
         Objects.requireNonNull(requestedTarget, "target point");
+        Objects.requireNonNull(declarationFacts, "declaration facts");
 
         Map<String, CpgNode> nodes = slice.nodes().stream()
                 .collect(Collectors.toMap(CpgNode::id, Function.identity()));
@@ -94,16 +107,42 @@ public final class CpgPathExtractor {
                 elements,
                 dataDependencies,
                 controlDependencies,
-                declarations(slice));
+                declarations(slice, declarationFacts));
     }
 
-    private static Map<String, ExtractedCpgPath.Declaration> declarations(CpgSlice slice) {
+    private static Map<String, ExtractedCpgPath.Declaration> declarations(
+            CpgSlice slice, DeclarationFacts facts) {
         var declarations = new LinkedHashMap<String, ExtractedCpgPath.Declaration>();
         slice.nodes().stream()
                 .filter(node -> node.kind() == CpgNode.Kind.LOCAL)
-                .forEach(node -> node.definitions().forEach(symbol -> declarations.put(symbol.id(),
-                        new ExtractedCpgPath.Declaration(node.location(), hasInitializer(slice, symbol)))));
+                .forEach(node -> node.definitions().forEach(symbol -> {
+                    DeclarationFacts.Declaration fact = fact(facts, slice, symbol, node);
+                    declarations.put(symbol.id(), new ExtractedCpgPath.Declaration(
+                            node.location(),
+                            fact == null ? hasInitializer(slice, symbol) : fact.initialized(),
+                            storage(fact)));
+                }));
         return declarations;
+    }
+
+    private static DeclarationFacts.Declaration fact(
+            DeclarationFacts facts,
+            CpgSlice slice,
+            CpgNode.Symbol declared,
+            CpgNode local) {
+        if (local.location().line() < 1) return null;
+        var match = facts.match(slice.method().name(), declared.name(),
+                local.location().line(), local.location().column());
+        return match.found() ? match.declaration() : null;
+    }
+
+    private static ExtractedCpgPath.Declaration.Storage storage(DeclarationFacts.Declaration fact) {
+        if (fact == null) return ExtractedCpgPath.Declaration.Storage.UNKNOWN;
+        return switch (fact.storage()) {
+            case AUTOMATIC -> ExtractedCpgPath.Declaration.Storage.AUTOMATIC;
+            case STATIC -> ExtractedCpgPath.Declaration.Storage.STATIC;
+            default -> ExtractedCpgPath.Declaration.Storage.UNKNOWN;
+        };
     }
 
     private static boolean hasInitializer(CpgSlice slice, CpgNode.Symbol declared) {

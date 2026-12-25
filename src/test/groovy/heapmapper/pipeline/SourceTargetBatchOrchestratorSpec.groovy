@@ -1,6 +1,10 @@
 package heapmapper.pipeline
 
 import heapmapper.cpg.CpgEdge
+import heapmapper.cpg.DeclarationFacts
+import heapmapper.cpg.DeclarationFacts.Declaration
+import heapmapper.cpg.DeclarationFacts.Kind
+import heapmapper.cpg.DeclarationFacts.Storage
 import heapmapper.cpg.CpgExpression
 import heapmapper.cpg.CpgMethod
 import heapmapper.cpg.CpgNode
@@ -25,6 +29,7 @@ import heapmapper.model.ViolationKind
 import spock.lang.Specification
 import spock.lang.TempDir
 
+import java.io.IOException
 import java.nio.file.Path
 import java.time.Duration
 
@@ -508,6 +513,48 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
         result.artifacts().complete() == false
     }
 
+    def "a NULL-initialized local pointer read at once is #status with declaration facts #description"() {
+        given:
+        def slice = nullInitializedLocalSlice(12)
+        def facts = storage == null ? DeclarationFacts.NONE
+                : new DeclarationFacts(DeclarationFacts.Status.AVAILABLE, "test", "", Duration.ZERO,
+                        [new Declaration("inspect", Kind.LOCAL, "x", "Cell *", storage, true, 9, 5, 9, 5)])
+        def source = { Path file -> facts } as DeclarationFactsSource
+
+        when:
+        def result = new SourceTargetBatchOrchestrator(source).process(batch(success(slice)))
+                .entries().first()
+
+        then:
+        result.status() == Status.valueOf(status)
+        result.reasonCode() == reason
+        fragment == null || result.diagnostic().contains(fragment)
+        result.lastSuccessfulStage() == (reason == null ? Stage.GENERATION : Stage.ENTRY_POINTER_RESOLUTION)
+
+        where:
+        description               | storage           | status        | reason                          | fragment
+        "of automatic storage"    | Storage.AUTOMATIC | "GENERATED"   | null                            | null
+        "of static storage"       | Storage.STATIC    | "UNSUPPORTED" | "UNDETERMINED_DECLARATION_STATE" | "is a static local and is read before a statement assignment"
+        "that are not available"  | null              | "UNSUPPORTED" | "UNDETERMINED_DECLARATION_STATE" | "the slice does not show whether it has static storage"
+    }
+
+    def "a declaration facts source that fails is a technical failure with its cause kept"() {
+        given:
+        def slice = nullInitializedLocalSlice(12)
+        def source = { Path file -> throw new IOException("facts directory is not readable") } as DeclarationFactsSource
+
+        when:
+        def result = new SourceTargetBatchOrchestrator(source).process(batch(success(slice)))
+                .entries().first()
+
+        then:
+        result.status() == Status.TECHNICAL_FAILURE
+        result.lastSuccessfulStage() == Stage.STRUCTURE_EXTRACTION
+        result.failedStage() == Stage.PATH_EXTRACTION
+        result.reasonCode() == "UNEXPECTED_EXCEPTION"
+        result.diagnostic().contains("declaration facts could not be read: facts directory is not readable")
+    }
+
     def "rejects a result whose stage does not match its artifact prefix"() {
         when:
         new SourceTargetBatchResult.TargetResult(
@@ -660,6 +707,29 @@ class SourceTargetBatchOrchestratorSpec extends Specification {
             control(first, second, TRUE),
             control(first, target, TRUE),
             control(second, target, TRUE)
+        ])
+    }
+
+    private static CpgSlice nullInitializedLocalSlice(int targetLine) {
+        def local = new CpgNode.Symbol("symbol:x", "node:x", "x", TYPE, 1)
+        def declaration = new CpgNode("node:x", CpgNode.Kind.LOCAL, "Cell *x", null,
+            new SourceLocation(FILE, targetLine - 3, 5), [local], [], [], null, null)
+        def guard = controlNode("node:guard:${targetLine}", targetLine - 2,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(P), new CpgExpression.NullLiteral()), [P])
+        def initializer = new CpgNode("node:init:${targetLine}", CpgNode.Kind.ASSIGNMENT, "x = NULL",
+            null, new SourceLocation(FILE, targetLine - 1, 5),
+            [new CpgNode.Symbol("symbol:x", "node:x", "x", TYPE, 1,
+                new SourceLocation(FILE, targetLine - 1, 11))], [], [],
+            binary(CpgExpression.BinaryOperator.ASSIGN,
+                new CpgExpression.SymbolRef(local.id()), new CpgExpression.NullLiteral()), null)
+        def target = targetNode("node:target:${targetLine}", targetLine, field(local, "value"), [local])
+        slice(target, [declaration, guard, initializer, target], [
+            cfg(guard, initializer, CpgEdge.BranchPolarity.TRUE),
+            cfg(initializer, target, CpgEdge.BranchPolarity.NONE),
+            control(guard, target, CpgEdge.BranchPolarity.TRUE),
+            new CpgEdge(initializer.id(), target.id(), CpgEdge.Kind.DATA,
+                CpgEdge.BranchPolarity.NONE, local.id())
         ])
     }
 

@@ -57,10 +57,21 @@ public record ExtractedCpgPath(
         this(target, targetNode, elements, dataDependencies, controlDependencies, Map.of());
     }
 
-    public record Declaration(SourceLocation location, boolean initialized) {
+    public record Declaration(SourceLocation location, boolean initialized, Storage storage) {
+
+        public enum Storage {
+            AUTOMATIC,
+            STATIC,
+            UNKNOWN
+        }
 
         public Declaration {
             Objects.requireNonNull(location, "declaration location");
+            Objects.requireNonNull(storage, "declaration storage");
+        }
+
+        public Declaration(SourceLocation location, boolean initialized) {
+            this(location, initialized, Storage.UNKNOWN);
         }
 
         public static boolean located(CpgNode.Symbol defined, SourceLocation definition) {

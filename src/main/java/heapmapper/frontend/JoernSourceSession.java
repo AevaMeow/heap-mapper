@@ -3,6 +3,7 @@ package heapmapper.frontend;
 import heapmapper.SourceDigest;
 import heapmapper.cpg.CpgSlice;
 import heapmapper.cpg.CpgSliceJsonReader;
+import heapmapper.cpg.DeclarationFacts;
 import heapmapper.cpg.OperationCandidate;
 import heapmapper.cpg.OperationCandidateCatalog;
 import heapmapper.cpg.OperationCandidateCatalogJsonReader;
@@ -54,6 +55,8 @@ public final class JoernSourceSession implements AutoCloseable {
     private final Map<Path, Path> cpgSources;
     private final Map<Path, String> sourceDigests;
     private final Map<Path, EligibilityLoad> cxx17Eligibility = new HashMap<>();
+    private final Map<Path, DeclarationFacts> declarationFacts = new HashMap<>();
+    private final DeclarationReader declarationReader;
     private final Duration cpgBuildTime;
     private final List<JoernSessionMetrics.ExportTiming> exportTimings = new ArrayList<>();
 
@@ -67,7 +70,8 @@ public final class JoernSourceSession implements AutoCloseable {
             Path joernParse,
             Path joern,
             Duration timeout,
-            Cxx17EligibilityValidator cxx17EligibilityValidator) throws IOException {
+            Cxx17EligibilityValidator cxx17EligibilityValidator,
+            DeclarationReader declarationReader) throws IOException {
         List<Path> sources = normalizeSources(requestedSources);
         SourceLanguage sessionLanguage = Objects.requireNonNull(language, "source language");
         Path workspace = Files.createTempDirectory("heap-mapper-joern-session-");
@@ -109,6 +113,7 @@ public final class JoernSourceSession implements AutoCloseable {
                     sources,
                     sessionLanguage,
                     cxx17EligibilityValidator,
+                    declarationReader,
                     input.cpgSources(),
                     digests,
                     buildTime);
@@ -134,6 +139,7 @@ public final class JoernSourceSession implements AutoCloseable {
             List<Path> sources,
             SourceLanguage language,
             Cxx17EligibilityValidator cxx17EligibilityValidator,
+            DeclarationReader declarationReader,
             Map<Path, Path> cpgSources,
             Map<Path, String> sourceDigests,
             Duration cpgBuildTime) {
@@ -149,6 +155,8 @@ public final class JoernSourceSession implements AutoCloseable {
         this.language = language;
         this.cxx17EligibilityValidator = Objects.requireNonNull(
                 cxx17EligibilityValidator, "C++17 eligibility validator");
+        this.declarationReader = Objects.requireNonNull(
+                declarationReader, "declaration reader");
         this.cpgSources = cpgSources;
         this.sourceDigests = sourceDigests;
         this.cpgBuildTime = cpgBuildTime;
@@ -321,6 +329,22 @@ public final class JoernSourceSession implements AutoCloseable {
 
     public synchronized JoernSessionMetrics metrics() {
         return new JoernSessionMetrics(cpgBuildTime, exportTimings);
+    }
+
+    /** Declaration facts of one session source, read once per source while the file is unchanged. */
+    public synchronized DeclarationFacts declarationFacts(Path requestedSource) throws IOException {
+        Path source = requireSessionSource(requestedSource);
+        if (language != SourceLanguage.C) {
+            return DeclarationFacts.NONE;
+        }
+        ensureCurrent();
+        DeclarationFacts facts = declarationFacts.get(source);
+        if (facts == null) {
+            facts = declarationReader.read(source);
+            ensureCurrent();
+            declarationFacts.put(source, facts);
+        }
+        return facts;
     }
 
     public synchronized boolean isClosed() {
