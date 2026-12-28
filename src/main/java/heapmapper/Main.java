@@ -300,7 +300,10 @@ public final class Main {
             case DOUBLE_FREE ->
                     normalized.contains("double-free")
                             || normalized.contains("attempting double-free");
-            case UNINITIALIZED_POINTER_USE -> false;
+            case USE_AFTER_SCOPE_EXIT ->
+                    normalized.contains("stack-use-after-scope")
+                            || normalized.contains("use-after-scope");
+            case DANGLING_POINTER_USE, UNINITIALIZED_POINTER_USE -> false;
         };
     }
 
@@ -310,6 +313,8 @@ public final class Main {
             case USE_AFTER_FREE -> "use-after-free";
             case DOUBLE_FREE -> "double free";
             case UNINITIALIZED_POINTER_USE -> "uninitialized pointer use";
+            case USE_AFTER_SCOPE_EXIT -> "use-after-scope";
+            case DANGLING_POINTER_USE -> "dangling pointer use";
         };
     }
 

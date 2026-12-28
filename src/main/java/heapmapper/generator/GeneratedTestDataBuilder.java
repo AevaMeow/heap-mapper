@@ -193,6 +193,13 @@ public final class GeneratedTestDataBuilder {
                 case PathOperation.Declare(var variable, var initial) -> {
                     if (initial instanceof PointerValue.NullPtr) preflight.markKnown(variable);
                 }
+                case PathOperation.AddrOf(var variable, var origin) -> throw failure(
+                        Reason.LOCAL_OBJECT_UNSUPPORTED,
+                        "local object " + variable + " of " + origin
+                                + " storage cannot be projected to the initial heap",
+                        path, index);
+                case PathOperation.EnterScope ignored -> { }
+                case PathOperation.LeaveScope ignored -> { }
             }
         }
     }

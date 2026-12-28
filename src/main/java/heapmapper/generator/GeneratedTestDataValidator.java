@@ -133,6 +133,7 @@ public final class GeneratedTestDataValidator {
         variables.define(data.rootVariable(), data.root());
         var freed = new HashSet<String>();
         var stores = new FieldStores();
+        int[] scopeDepth = {0};
         ReplayViolation observed = null;
 
         for (int index = 0; index < path.document().operations().size(); index++) {
@@ -161,6 +162,18 @@ public final class GeneratedTestDataValidator {
                             "validator cannot replay runtime allocation", path, index);
                     case PathOperation.Declare(var variable, var initial) ->
                             variables.declare(variable, initial);
+                    case PathOperation.AddrOf(var variable, var origin) -> throw unsupported(
+                            Reason.LOCAL_OBJECT_UNSUPPORTED,
+                            "validator cannot replay the local object " + variable
+                                    + " of " + origin + " storage",
+                            path, index);
+                    case PathOperation.EnterScope ignored -> scopeDepth[0]++;
+                    case PathOperation.LeaveScope ignored -> {
+                        if (--scopeDepth[0] < 0) {
+                            throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                                    "scope exit without a matching scope entry", path, index);
+                        }
+                    }
                 }
             } catch (ReplayViolation violation) {
                 observed = violation;

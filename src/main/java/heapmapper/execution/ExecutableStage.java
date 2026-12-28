@@ -422,6 +422,10 @@ public final class ExecutableStage {
 
     private static ViolationKind sanitizerKind(String output) {
         String normalized = output.toLowerCase(Locale.ROOT);
+        if (normalized.contains("stack-use-after-scope")
+                || normalized.contains("use-after-scope")) {
+            return ViolationKind.USE_AFTER_SCOPE_EXIT;
+        }
         if (normalized.contains("heap-use-after-free")
                 || normalized.contains("use-after-free")) {
             return ViolationKind.USE_AFTER_FREE;

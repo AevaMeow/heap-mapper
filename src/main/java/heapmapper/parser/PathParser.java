@@ -3,6 +3,7 @@ package heapmapper.parser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import heapmapper.model.FieldModel;
+import heapmapper.model.MemoryOrigin;
 import heapmapper.model.PathDocument;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
@@ -94,8 +95,23 @@ public final class PathParser {
             case "deref"      -> new PathOperation.Deref(requiredString(item, "expr"));
             case "declare"    -> new PathOperation.Declare(
                     requiredString(item, "var"), declarationState(requiredString(item, "state")));
+            case "addr_of"    -> new PathOperation.AddrOf(
+                    requiredString(item, "var"), objectOrigin(requiredString(item, "origin")));
+            case "enter_scope" -> new PathOperation.EnterScope();
+            case "leave_scope" -> new PathOperation.LeaveScope();
             default -> throw new IllegalArgumentException(
                     "unsupported path operation '" + opNode.asText() + "'");
+        };
+    }
+
+    private static MemoryOrigin objectOrigin(String origin) {
+        return switch (origin) {
+            case "automatic" -> MemoryOrigin.AUTOMATIC;
+            case "static"    -> MemoryOrigin.STATIC;
+            case "unknown"   -> MemoryOrigin.UNKNOWN;
+            default -> throw new IllegalArgumentException(
+                    "unsupported object origin '" + origin
+                            + "'; expected 'automatic', 'static' or 'unknown'");
         };
     }
 

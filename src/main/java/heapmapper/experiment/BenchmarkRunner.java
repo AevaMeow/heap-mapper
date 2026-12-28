@@ -808,6 +808,18 @@ public final class BenchmarkRunner {
                     return OracleSource.unsupported(
                             "pointer declarations are not replayed by the synthetic oracle");
                 }
+                case PathOperation.AddrOf(var variable, var origin) -> {
+                    return OracleSource.unsupported(
+                            "local objects are not replayed by the synthetic oracle");
+                }
+                case PathOperation.EnterScope ignored -> {
+                    return OracleSource.unsupported(
+                            "scope operations are not replayed by the synthetic oracle");
+                }
+                case PathOperation.LeaveScope ignored -> {
+                    return OracleSource.unsupported(
+                            "scope operations are not replayed by the synthetic oracle");
+                }
             }
         }
 
@@ -876,7 +888,10 @@ public final class BenchmarkRunner {
             case DOUBLE_FREE ->
                     normalized.contains("double-free")
                             || normalized.contains("attempting double-free");
-            case UNINITIALIZED_POINTER_USE -> false;
+            case USE_AFTER_SCOPE_EXIT ->
+                    normalized.contains("stack-use-after-scope")
+                            || normalized.contains("use-after-scope");
+            case DANGLING_POINTER_USE, UNINITIALIZED_POINTER_USE -> false;
         };
     }
 

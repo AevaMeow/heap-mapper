@@ -1,5 +1,6 @@
 package heapmapper
 
+import heapmapper.model.MemoryOrigin
 import heapmapper.model.PathOperation
 import heapmapper.parser.PathParser
 import spock.lang.Specification
@@ -75,5 +76,62 @@ class ParserSpec extends Specification {
         document.entryPointer() == "root"
         document.targetFunction() == "inspect_tree"
         document.operations() == [new PathOperation.Constraint("root != NULL")]
+    }
+
+    def "parses object declarations and scope operations"() {
+        given:
+        def json = '''
+            [
+              {"op": "enter_scope"},
+              {"op": "addr_of", "var": "local", "origin": "automatic"},
+              {"op": "addr_of", "var": "cache", "origin": "static"},
+              {"op": "addr_of", "var": "external", "origin": "unknown"},
+              {"op": "leave_scope"}
+            ]
+        '''
+
+        when:
+        def ops = PathParser.parseOperationsFromString(json)
+
+        then:
+        ops == [
+                new PathOperation.EnterScope(),
+                new PathOperation.AddrOf("local", MemoryOrigin.AUTOMATIC),
+                new PathOperation.AddrOf("cache", MemoryOrigin.STATIC),
+                new PathOperation.AddrOf("external", MemoryOrigin.UNKNOWN),
+                new PathOperation.LeaveScope()
+        ]
+    }
+
+    def "an object declaration with the origin #origin is rejected by the parser"() {
+        given:
+        def json = '[{"op": "addr_of", "var": "local", "origin": "' + origin + '"}]'
+
+        when:
+        PathParser.parseOperationsFromString(json)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains("unsupported object origin")
+
+        where:
+        origin << ["heap", "Heap"]
+    }
+
+    def "an object declaration without #description is rejected by the parser"() {
+        given:
+        def json = '[{"op": "addr_of"' + arguments + '}]'
+
+        when:
+        PathParser.parseOperationsFromString(json)
+
+        then:
+        thrown(IllegalArgumentException)
+
+        where:
+        description           | arguments
+        "a variable"          | ', "origin": "automatic"'
+        "an origin"           | ', "var": "local"'
+        "a non-blank origin"  | ', "var": "local", "origin": " "'
     }
 }

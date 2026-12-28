@@ -1146,6 +1146,12 @@ public final class CpgToPathTranslator {
                     : "runtime CPG field read " + element.nodeId();
             case PathOperation.Declare declaration ->
                     declarationExplanation(element, declaration.var(), null);
+            case PathOperation.AddrOf ignored -> throw new IllegalStateException(
+                    "the translator does not produce address-of declarations");
+            case PathOperation.EnterScope ignored -> throw new IllegalStateException(
+                    "the translator does not produce scope entries");
+            case PathOperation.LeaveScope ignored -> throw new IllegalStateException(
+                    "the translator does not produce scope exits");
         };
     }
 

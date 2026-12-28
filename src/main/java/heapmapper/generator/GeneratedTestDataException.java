@@ -7,6 +7,7 @@ public final class GeneratedTestDataException extends RuntimeException {
     public enum Reason {
         RUNTIME_ALLOCATION_UNSUPPORTED,
         RUNTIME_ROOT_REASSIGNMENT_UNSUPPORTED,
+        LOCAL_OBJECT_UNSUPPORTED,
         BACKEND_ALIAS_REFINEMENT_UNSUPPORTED,
         UNSUPPORTED_OPERATION_PHASE,
         UNSUPPORTED_CONSTRAINT,

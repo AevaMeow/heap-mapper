@@ -31,6 +31,8 @@ public final class AddressMapper {
     private final Set<String> declaredVariables = new LinkedHashSet<>();
     private final List<String[]> aliases = new ArrayList<>();
     private final Set<Set<String>> inequalities = new HashSet<>();
+    private final Deque<Scope> scopes = new ArrayDeque<>();
+    private final Set<String> outOfScope = new HashSet<>();
 
     private int nextAddress = 1;
     private ResultStatus resultStatus = ResultStatus.SAFE;
@@ -53,6 +55,7 @@ public final class AddressMapper {
         this.rootVariable = rootVariable;
         this.targetFunction = targetFunction;
         this.structure = Objects.requireNonNull(structure, "structure");
+        scopes.push(new Scope());
     }
 
     public MappingResult processPath(List<PathOperation> operations) {
@@ -93,19 +96,89 @@ public final class AddressMapper {
             case PathOperation.Free(var v) -> free(v);
             case PathOperation.Deref(var expr) -> dereference(expr);
             case PathOperation.Declare(var v, var initial) -> declare(v, initial);
+            case PathOperation.AddrOf(var v, var origin) -> addrOf(v, origin);
+            case PathOperation.EnterScope ignored -> enterScope();
+            case PathOperation.LeaveScope ignored -> leaveScope();
+        }
+    }
+
+    private void addrOf(String variable, MemoryOrigin origin) {
+        requireDeclarable(variable, "object");
+        int address = nextAddress++;
+        MemoryObject created = switch (origin) {
+            case AUTOMATIC -> automaticObject(address);
+            case STATIC -> MemoryObject.staticObject(address);
+            case UNKNOWN -> MemoryObject.unknownOrigin(address);
+            case HEAP -> throw new IllegalStateException("heap objects are created by malloc");
+        };
+        objects.put(address, created);
+        if (origin == MemoryOrigin.AUTOMATIC) {
+            scopes.peek().automaticObjects.add(address);
+        }
+        scopes.peek().declarations.add(variable);
+        declaredVariables.add(variable);
+        outOfScope.remove(variable);
+        env.put(variable, new PointerValue.KnownPtr(address));
+    }
+
+    private MemoryObject automaticObject(int address) {
+        MemoryObject object = MemoryObject.automatic(address);
+        for (FieldModel field : structure.pointerFields()) {
+            object = object.withPointerField(field.name(), new PointerValue.UninitializedPtr());
+        }
+        return object;
+    }
+
+    private void enterScope() {
+        scopes.push(new Scope());
+    }
+
+    private void leaveScope() {
+        if (scopes.size() <= 1) {
+            throw new IllegalArgumentException("scope exit without a matching scope entry");
+        }
+        Scope scope = scopes.pop();
+        for (int address : scope.automaticObjects) {
+            MemoryObject object = Objects.requireNonNull(objects.get(address), "object " + address);
+            if (object.lifetime() == LifetimeState.LIVE) {
+                objects.put(address, object.expire(LifetimeEndReason.SCOPE_EXIT));
+            }
+        }
+        for (String variable : scope.declarations) {
+            detach(variable);
+            env.remove(variable);
+            declaredVariables.remove(variable);
+            outOfScope.add(variable);
         }
     }
 
     private void declare(String variable, PointerValue initial) {
+        requireDeclarable(variable, "pointer variable");
+        scopes.peek().declarations.add(variable);
+        declaredVariables.add(variable);
+        outOfScope.remove(variable);
+        env.put(variable, initial);
+    }
+
+    private void requireDeclarable(String variable, String what) {
+        if (scopes.peek().declarations.contains(variable)) {
+            throw new IllegalArgumentException(what + " is declared twice: " + variable);
+        }
         if (declaredVariables.contains(variable)) {
-            throw new IllegalArgumentException("pointer variable is declared twice: " + variable);
+            throw new IllegalArgumentException(
+                    what + " shadows a declaration of an outer scope: " + variable);
         }
         if (env.containsKey(variable) || isRelatedBeforeDeclaration(variable)) {
             throw new IllegalArgumentException(
-                    "pointer variable is used before its declaration: " + variable);
+                    what + " is used before its declaration: " + variable);
         }
-        declaredVariables.add(variable);
-        env.put(variable, initial);
+    }
+
+    private void requireInScope(String variable) {
+        if (outOfScope.contains(variable)) {
+            throw new IllegalArgumentException(
+                    "variable is used after its scope ended: " + variable);
+        }
     }
 
     private boolean isRelatedBeforeDeclaration(String variable) {
@@ -128,8 +201,11 @@ public final class AddressMapper {
         String op  = m.group("op");
         Term right = parseTerm(m.group("right"));
         constraints.add(normalized);
+        requireInScope(left);
+        requireInScope(right);
         requireInitialized(left);
         requireInitialized(right);
+        requireInitializedFields(left, right);
 
         if (isNumericConstraint(left, right)) {
             applyNumericConstraint(left, op, right);
@@ -205,6 +281,15 @@ public final class AddressMapper {
         }
         int addr = ((PointerValue.KnownPtr) val).address();
         MemoryObject object = Objects.requireNonNull(objects.get(addr), "object " + addr);
+        if (object.origin() == MemoryOrigin.AUTOMATIC || object.origin() == MemoryOrigin.STATIC) {
+            throw new IllegalArgumentException("free does not apply to the "
+                    + object.origin() + " object " + addr + " referenced by " + variable);
+        }
+        if (object.origin() == MemoryOrigin.UNKNOWN) {
+            throw new IllegalArgumentException(
+                    "free of the object " + addr + " of unknown origin referenced by "
+                            + variable + " is undetermined");
+        }
         if (object.lifetime() == LifetimeState.EXPIRED) {
             throw PathViolationException.doubleFree(variable);
         }
@@ -428,6 +513,15 @@ public final class AddressMapper {
         };
     }
 
+    private void requireInScope(Term term) {
+        String variable = switch (term) {
+            case Term.VarTerm(var name) -> name;
+            case Term.FieldTerm(var base, var field) -> base;
+            default -> null;
+        };
+        if (variable != null) requireInScope(variable);
+    }
+
     private void requireInitialized(Term term) {
         String variable = switch (term) {
             case Term.VarTerm(var name) -> name;
@@ -444,6 +538,20 @@ public final class AddressMapper {
             throw PathViolationException.uninitializedPointerUse(expression);
         }
         return value;
+    }
+
+    private void requireInitializedFields(Term... terms) {
+        for (Term term : terms) {
+            if (term instanceof Term.FieldTerm(var base, var field)
+                    && structure.requireField(field).kind() == FieldModel.Kind.POINTER
+                    && env.get(base) instanceof PointerValue.KnownPtr known) {
+                MemoryObject object = objects.get(known.address());
+                if (object != null
+                        && object.pointerFields().get(field) instanceof PointerValue.UninitializedPtr) {
+                    throw PathViolationException.uninitializedPointerUse(base + "." + field);
+                }
+            }
+        }
     }
 
     private void writePointer(Term term, PointerValue value) {
@@ -470,6 +578,7 @@ public final class AddressMapper {
             PointerValue existing = baseObject.pointerFields().get(field);
             if (existing != null
                     && !(existing instanceof PointerValue.UnknownPtr)
+                    && !(existing instanceof PointerValue.UninitializedPtr)
                     && !existing.equals(resolved)) {
                 throw new InfeasiblePathException(base + "." + field + " has conflicting pointer values");
             }
@@ -498,6 +607,12 @@ public final class AddressMapper {
         } else if (!runtimeStores.contains(key)) {
             MemoryObject entry = entryObjects.get(baseAddress);
             if (entry != null && !entry.pointerFields().containsKey(field)) {
+                if (value instanceof PointerValue.KnownPtr known
+                        && !entryObjects.containsKey(known.address())) {
+                    throw new IllegalArgumentException("input structure object " + baseAddress
+                            + " cannot reference the runtime object " + known.address()
+                            + " in its entry state");
+                }
                 entryObjects.put(baseAddress, entry.withPointerField(field, value));
             }
         }
@@ -505,6 +620,7 @@ public final class AddressMapper {
     }
 
     private void setVariable(String variable, PointerValue value) {
+        requireInScope(variable);
         PointerValue resolved = (value instanceof PointerValue.UnknownPtr)
                 ? new PointerValue.KnownPtr(newAddress(true)) : value;
         Set<String>   group  = aliasGroup(variable);
@@ -521,6 +637,7 @@ public final class AddressMapper {
     }
 
     private void defineVariable(String variable, PointerValue value) {
+        requireInScope(variable);
         detach(variable);
         env.put(variable, value);
     }
@@ -547,6 +664,7 @@ public final class AddressMapper {
     }
 
     private PointerValue getVariableValue(String variable) {
+        requireInScope(variable);
         Set<String>   group = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
         if (known.size() > 1) throw InfeasiblePathException.pointerEqualityConflict();
@@ -588,7 +706,7 @@ public final class AddressMapper {
     private MemoryObject requireLive(int address, String variable) {
         MemoryObject object = Objects.requireNonNull(objects.get(address), "object " + address);
         if (object.lifetime() == LifetimeState.EXPIRED) {
-            throw PathViolationException.useAfterFree(variable);
+            throw PathViolationException.useAfterLifetimeEnd(variable, object.endReason());
         }
         return object;
     }
@@ -682,6 +800,11 @@ public final class AddressMapper {
             case Term.VarTerm(var n)       -> n;
             case Term.FieldTerm(var b, var f) -> b + "." + f;
         };
+    }
+
+    private static final class Scope {
+        private final Set<Integer> automaticObjects = new LinkedHashSet<>();
+        private final Set<String> declarations = new LinkedHashSet<>();
     }
 
     private MappingResult buildResult() {

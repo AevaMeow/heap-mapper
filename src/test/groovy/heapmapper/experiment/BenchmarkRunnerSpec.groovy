@@ -64,4 +64,74 @@ class BenchmarkRunnerSpec extends Specification {
                 .forEach(Files::deleteIfExists)
         }
     }
+
+    def "a benchmark path with #description is classified #expected without a runtime check"() {
+        given:
+        def directory = Files.createTempDirectory("heap-mapper-lifetime-")
+        def input = directory.resolve("local.json")
+        def manifest = directory.resolve("manifest.json")
+        def report = directory.resolve("report")
+        Files.writeString(input, '''
+            {
+              "structure": {
+                "name": "Node",
+                "fields": [
+                  {"name": "key", "type": "int"},
+                  {"name": "next", "type": "pointer", "target": "Node"}
+                ]
+              },
+              "entry_pointer": "p",
+              "target_function": "target_function",
+              "path": [
+                {"op": "enter_scope"},
+                {"op": "addr_of", "var": "local", "origin": "'''+origin+'''"},
+                {"op": "assign", "lhs": "'''+store+'''", "rhs": "'''+value+'''"},
+                '''+tail+'''
+              ]
+            }
+        ''')
+        Files.writeString(manifest, '''
+            {
+              "name": "lifetime-regression",
+              "cases": [
+                {
+                  "id": "local",
+                  "category": "object-lifetime",
+                  "input": "local.json",
+                  "expected": "'''+expected+'''"
+                }
+              ]
+            }
+        ''')
+
+        when:
+        int exitCode = BenchmarkRunner.run([
+            manifest.toString(),
+            "--out", report.toString(),
+            "--iterations", "1",
+            "--baseline-attempts", "0"
+        ] as String[])
+
+        then:
+        exitCode == 0
+
+        and:
+        def cells = Files.readAllLines(report.resolve("results.csv"))
+                .find { it.startsWith('"local"') }.replace('"', "").split(",", -1)
+        cells[9] == expected
+        cells[20] == runtimeSupported
+        cells[28] == "true"
+
+        cleanup:
+        if (directory != null) {
+            Files.walk(directory)
+                .sorted(Comparator.reverseOrder())
+                .forEach(Files::deleteIfExists)
+        }
+
+        where:
+        description                             | origin      | store        | value   | expected      | runtimeSupported | tail
+        "an automatic object left uninitialized" | "automatic" | "x"          | "local" | "UNSUPPORTED" | ""               | '{"op": "leave_scope"}, {"op": "deref", "expr": "p.key"}'
+        "a static object"                       | "static"    | "local.next" | "NULL"  | "SAFE"        | "false"          | '{"op": "deref", "expr": "local.key"}'
+    }
 }
