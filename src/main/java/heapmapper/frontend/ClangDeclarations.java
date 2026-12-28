@@ -102,8 +102,9 @@ public final class ClangDeclarations implements DeclarationReader {
                 return facts(UNSUPPORTED_AST,
                         "Clang did not produce a JSON AST root", elapsed);
             }
+            byte[] bytes = Files.readAllBytes(source);
             return new DeclarationFacts(AVAILABLE, "Clang AST: " + compiler, "", elapsed,
-                    locals(root, source, Files.readAllBytes(source)));
+                    locals(root, source, bytes), blocks(root, source, bytes));
         } finally {
             Files.deleteIfExists(ast);
             Files.deleteIfExists(log);
@@ -175,6 +176,51 @@ public final class ClangDeclarations implements DeclarationReader {
             }
         }
         return List.copyOf(declarations);
+    }
+
+    static List<DeclarationFacts.Block> blocks(JsonNode root, Path source, byte[] bytes) {
+        Walk walk = new Walk();
+        walk.visit(root);
+        Text text = new Text(bytes);
+        var blocks = new ArrayList<DeclarationFacts.Block>();
+        for (JsonNode node : children(root)) {
+            if (!"FunctionDecl".equals(text(node, "kind")) || node.path("isImplicit").asBoolean(false)) {
+                continue;
+            }
+            for (JsonNode child : children(node)) {
+                if ("CompoundStmt".equals(text(child, "kind"))) {
+                    for (JsonNode statement : children(child)) {
+                        collectBlocks(statement, walk, source, text, text(node, "name"), blocks);
+                    }
+                }
+            }
+        }
+        return List.copyOf(blocks);
+    }
+
+    private static void collectBlocks(
+            JsonNode node,
+            Walk walk,
+            Path source,
+            Text text,
+            String function,
+            List<DeclarationFacts.Block> blocks) {
+        if ("FunctionDecl".equals(text(node, "kind"))) return;
+        if ("CompoundStmt".equals(text(node, "kind")) && node.path("range").has("begin")) {
+            Position begin = walk.position(node.get("range").get("begin"), source);
+            Position end = walk.position(node.get("range").get("end"), source);
+            DeclarationFacts.Block block = new DeclarationFacts.Block(
+                    function, begin.line(), column(text, begin), end.line(), column(text, end));
+            if (block.located()) blocks.add(block);
+        }
+        for (JsonNode child : children(node)) {
+            collectBlocks(child, walk, source, text, function, blocks);
+        }
+    }
+
+    private static Integer column(Text text, Position position) {
+        int index = text.index(position);
+        return index < 0 ? null : Integer.valueOf(text.columnOf(index));
     }
 
     private static void collect(

@@ -166,6 +166,8 @@ public final class CpgSliceJsonReader {
                     requiredString(node, "field_name"),
                     requiredString(node, "owner_type_id"),
                     requiredString(node, "result_type_id"));
+            case "ADDRESS_OF" -> new CpgExpression.AddressOf(
+                    requiredString(node, "symbol_id"));
             case "BINARY" -> new CpgExpression.Binary(
                     requiredEnum(node, "operator", CpgExpression.BinaryOperator.class),
                     parseRequiredExpression(node, "left"),

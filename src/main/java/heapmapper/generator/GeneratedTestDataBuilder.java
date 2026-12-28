@@ -5,6 +5,7 @@ import heapmapper.extractor.OperationPhase;
 import heapmapper.extractor.OperationProvenance;
 import heapmapper.model.FieldModel;
 import heapmapper.model.MappingResult;
+import heapmapper.model.MemoryOrigin;
 import heapmapper.model.MemoryObject;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 import static heapmapper.generator.GeneratedTestData.ValueOrigin.BACKEND_WITNESS;
@@ -193,11 +195,15 @@ public final class GeneratedTestDataBuilder {
                 case PathOperation.Declare(var variable, var initial) -> {
                     if (initial instanceof PointerValue.NullPtr) preflight.markKnown(variable);
                 }
-                case PathOperation.AddrOf(var variable, var origin) -> throw failure(
-                        Reason.LOCAL_OBJECT_UNSUPPORTED,
-                        "local object " + variable + " of " + origin
-                                + " storage cannot be projected to the initial heap",
-                        path, index);
+                case PathOperation.AddrOf(var variable, var origin) -> {
+                    if (origin != MemoryOrigin.AUTOMATIC) {
+                        throw failure(Reason.LOCAL_OBJECT_UNSUPPORTED,
+                                "local object " + variable + " of " + origin
+                                        + " storage cannot be projected to the initial heap",
+                                path, index);
+                    }
+                    preflight.markKnown(variable);
+                }
                 case PathOperation.EnterScope ignored -> { }
                 case PathOperation.LeaveScope ignored -> { }
             }
@@ -286,9 +292,16 @@ public final class GeneratedTestDataBuilder {
     }
 
     private static void validateWitnessObjects(ExtractedPath path, MappingResult mapping) {
-        if (!mapping.objects().keySet().equals(mapping.inputStructure().keySet())) {
+        Set<Integer> outside = new TreeSet<>(mapping.objects().keySet());
+        outside.removeAll(mapping.inputStructure().keySet());
+        List<Integer> unsupported = outside.stream()
+                .filter(address -> mapping.object(address) == null
+                        || mapping.object(address).origin() != MemoryOrigin.AUTOMATIC)
+                .toList();
+        if (!unsupported.isEmpty()) {
             throw failure(Reason.UNRESOLVED_INPUT_ADDRESS,
-                    "supported replay contains objects outside the input-address set",
+                    "supported replay contains objects outside the input-address set"
+                            + " that are not automatic local objects: " + unsupported,
                     path, null);
         }
     }

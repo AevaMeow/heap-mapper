@@ -88,8 +88,10 @@ public final class SourceTargetBatchOrchestrator {
         }
 
         ExtractedCpgPath extracted;
+        DeclarationFacts facts;
         try {
-            extracted = pathExtractor.extract(slice, declarationFacts(slice));
+            facts = declarationFacts(slice);
+            extracted = pathExtractor.extract(slice, facts);
             artifacts = artifacts(slice, structure, extracted, null, null);
         } catch (UnsupportedCpgPathException unsupported) {
             return failure(target, Status.UNSUPPORTED, Stage.STRUCTURE_EXTRACTION,
@@ -123,7 +125,7 @@ public final class SourceTargetBatchOrchestrator {
 
         ExtractedPath translated;
         try {
-            translated = translator.translate(extracted, structure, entryPointer.symbolId());
+            translated = translator.translate(extracted, structure, entryPointer.symbolId(), facts);
             artifacts = artifacts(slice, structure, extracted, entryPointer, translated);
         } catch (UnsupportedCpgTranslationException failure) {
             Status status = technicalTranslationFailure(failure)

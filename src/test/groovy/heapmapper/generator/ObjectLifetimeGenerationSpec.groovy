@@ -48,7 +48,7 @@ class ObjectLifetimeGenerationSpec extends Specification {
                 + " storage cannot be projected to the initial heap")
 
         where:
-        origin << [MemoryOrigin.AUTOMATIC, MemoryOrigin.STATIC, MemoryOrigin.UNKNOWN]
+        origin << [MemoryOrigin.STATIC, MemoryOrigin.UNKNOWN]
     }
 
     def "a scope exit without a matching entry is reported as unsupported backend semantics"() {

@@ -10,10 +10,36 @@ public record DeclarationFacts(
         String tool,
         String diagnostic,
         Duration elapsed,
-        List<Declaration> declarations) {
+        List<Declaration> declarations,
+        List<Block> blocks) {
 
     public static final DeclarationFacts NONE = new DeclarationFacts(
             Status.UNAVAILABLE, "none", "no declaration facts were requested", Duration.ZERO, List.of());
+
+    public DeclarationFacts(
+            Status status,
+            String tool,
+            String diagnostic,
+            Duration elapsed,
+            List<Declaration> declarations) {
+        this(status, tool, diagnostic, elapsed, declarations, List.of());
+    }
+
+    public record Block(
+            String function,
+            Integer startLine,
+            Integer startColumn,
+            Integer endLine,
+            Integer endColumn) {
+
+        public Block {
+            Objects.requireNonNull(function, "block function");
+        }
+
+        public boolean located() {
+            return startLine != null && startColumn != null && endLine != null && endColumn != null;
+        }
+    }
 
     public enum Status {
         AVAILABLE,
@@ -75,6 +101,7 @@ public record DeclarationFacts(
         Objects.requireNonNull(diagnostic, "declaration facts diagnostic");
         Objects.requireNonNull(elapsed, "declaration facts elapsed time");
         declarations = List.copyOf(Objects.requireNonNull(declarations, "declarations"));
+        blocks = List.copyOf(Objects.requireNonNull(blocks, "blocks"));
     }
 
     public boolean available() {

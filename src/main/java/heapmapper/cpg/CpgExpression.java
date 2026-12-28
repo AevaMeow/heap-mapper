@@ -8,7 +8,8 @@ public sealed interface CpgExpression
                 CpgExpression.NullLiteral,
                 CpgExpression.IntegerLiteral,
                 CpgExpression.FieldRef,
-                CpgExpression.Binary {
+                CpgExpression.Binary,
+                CpgExpression.AddressOf {
 
     enum BinaryOperator {
         EQUALS,
@@ -38,6 +39,13 @@ public sealed interface CpgExpression
             requireText(fieldName, "field expression field name");
             requireText(ownerTypeId, "field expression owner type id");
             requireText(resultTypeId, "field expression result type id");
+        }
+    }
+
+    record AddressOf(String symbolId) implements CpgExpression {
+
+        public AddressOf {
+            requireText(symbolId, "address-of symbol id");
         }
     }
 

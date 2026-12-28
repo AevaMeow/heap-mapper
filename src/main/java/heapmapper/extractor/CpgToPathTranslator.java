@@ -2,14 +2,19 @@ package heapmapper.extractor;
 
 import heapmapper.cpg.CpgExpression;
 import heapmapper.cpg.CpgNode;
+import heapmapper.cpg.DeclarationFacts;
 import heapmapper.cpg.SourceLocation;
 import heapmapper.model.FieldModel;
+import heapmapper.model.MemoryOrigin;
 import heapmapper.model.PathDocument;
 import heapmapper.model.PathOperation;
 import heapmapper.model.PointerValue;
 import heapmapper.model.StructureModel;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,16 +36,53 @@ public final class CpgToPathTranslator {
             ExtractedCpgPath path,
             StructureModel structure,
             String entryPointerSymbolId) {
+        return translate(path, structure, entryPointerSymbolId, DeclarationFacts.NONE);
+    }
+
+    public ExtractedPath translate(
+            ExtractedCpgPath path,
+            StructureModel structure,
+            String entryPointerSymbolId,
+            DeclarationFacts facts) {
         Objects.requireNonNull(path, "extracted CPG path");
         Objects.requireNonNull(structure, "structure model");
         Objects.requireNonNull(entryPointerSymbolId, "entry pointer symbol id");
+        Objects.requireNonNull(facts, "declaration facts");
 
         Context context = buildContext(path, structure, entryPointerSymbolId);
         validatePath(path, context);
 
         var operations = new ArrayList<PathOperation>(path.elements().size());
         var provenance = new ArrayList<OperationProvenance>(path.elements().size());
+        List<DeclarationFacts.Block> blocks = blocks(path, facts);
+        var openBlocks = new ArrayDeque<DeclarationFacts.Block>();
         for (CpgPathElement element : path.elements()) {
+            if (phase(element, context) != OperationPhase.INITIAL_STATE_CONSTRAINT
+                    || !context.objectsBefore().getOrDefault(element.nodeId(), List.of()).isEmpty()) {
+                while (!openBlocks.isEmpty() && follows(element, openBlocks.peek())) {
+                    DeclarationFacts.Block left = openBlocks.pop();
+                    operations.add(new PathOperation.LeaveScope());
+                    provenance.add(toScopeProvenance(operations.size() - 1, element,
+                            "exit of the block that ends at line " + left.endLine()
+                                    + " before " + element.nodeId()));
+                }
+                for (DeclarationFacts.Block block : blocks) {
+                    if (!openBlocks.contains(block) && contains(block, element)) {
+                        openBlocks.push(block);
+                        operations.add(new PathOperation.EnterScope());
+                        provenance.add(toScopeProvenance(operations.size() - 1, element,
+                                "entry into the block that starts at line " + block.startLine()
+                                        + " before " + element.nodeId()));
+                    }
+                }
+            }
+            for (CpgNode.Symbol object : context.objectsBefore()
+                    .getOrDefault(element.nodeId(), List.of())) {
+                int objectIndex = operations.size();
+                operations.add(new PathOperation.AddrOf(object.name(),
+                        objectOrigin(context.objects().get(object.id()))));
+                provenance.add(toObjectProvenance(objectIndex, element, object));
+            }
             for (CpgNode.Symbol local : context.declarationsBefore()
                     .getOrDefault(element.nodeId(), List.of())) {
                 DeclaredState state = declarationState(local, element, context);
@@ -148,6 +190,7 @@ public final class CpgToPathTranslator {
                     "path references additional undefined pointer symbol "
                             + otherUndefinedPointers.getFirst().id());
         }
+        Map<String, ExtractedCpgPath.Declaration> objects = localObjects(symbols, entryPointer, path);
         return new Context(
                 structure,
                 Map.copyOf(symbols),
@@ -156,8 +199,93 @@ public final class CpgToPathTranslator {
                 entryPointer,
                 entryPointer.typeId(),
                 localDeclarations(firstMentions, definitions, entryPointer),
+                objects,
+                objectsBefore(firstMentions, objects),
                 mentions(elementsById),
                 path);
+    }
+
+    private static Map<String, ExtractedCpgPath.Declaration> localObjects(
+            Map<String, CpgNode.Symbol> symbols,
+            CpgNode.Symbol entryPointer,
+            ExtractedCpgPath path) {
+        var objects = new LinkedHashMap<String, ExtractedCpgPath.Declaration>();
+        symbols.values().stream()
+                .filter(symbol -> symbol.pointerDepth() == 0)
+                .filter(symbol -> symbol.typeId().equals(entryPointer.typeId()))
+                .filter(symbol -> path.declarations().containsKey(symbol.id()))
+                .forEach(symbol -> objects.put(symbol.id(),
+                        path.declarations().get(symbol.id())));
+        return Map.copyOf(objects);
+    }
+
+    private static Map<String, List<CpgNode.Symbol>> objectsBefore(
+            Map<String, FirstMention> firstMentions,
+            Map<String, ExtractedCpgPath.Declaration> objects) {
+        var before = new LinkedHashMap<String, List<CpgNode.Symbol>>();
+        firstMentions.values().stream()
+                .filter(mention -> objects.containsKey(mention.symbol().id()))
+                .forEach(mention -> before
+                        .computeIfAbsent(mention.element().nodeId(), ignored -> new ArrayList<>())
+                        .add(mention.symbol()));
+        var copy = new LinkedHashMap<String, List<CpgNode.Symbol>>();
+        before.forEach((key, value) -> copy.put(key, List.copyOf(value)));
+        return Map.copyOf(copy);
+    }
+
+    private static List<DeclarationFacts.Block> blocks(
+            ExtractedCpgPath path,
+            DeclarationFacts facts) {
+        if (!facts.available()) return List.of();
+        String function = path.target().function();
+        return facts.blocks().stream()
+                .filter(DeclarationFacts.Block::located)
+                .filter(block -> block.function().equals(function))
+                .sorted(Comparator.comparing(DeclarationFacts.Block::startLine)
+                        .thenComparing(DeclarationFacts.Block::startColumn))
+                .toList();
+    }
+
+    private static boolean follows(
+            CpgPathElement element,
+            DeclarationFacts.Block block) {
+        SourceLocation location = element.provenance().location();
+        if (location.line() != block.endLine()) return location.line() > block.endLine();
+        return column(location) > block.endColumn();
+    }
+
+    private static boolean contains(DeclarationFacts.Block block, CpgPathElement element) {
+        SourceLocation location = element.provenance().location();
+        if (follows(element, block)) return false;
+        if (location.line() != block.startLine()) return location.line() > block.startLine();
+        return column(location) >= block.startColumn();
+    }
+
+    private static int column(SourceLocation location) {
+        return location.column() == null ? 1 : location.column();
+    }
+
+    private static OperationProvenance toScopeProvenance(
+            int index,
+            CpgPathElement element,
+            String explanation) {
+        CpgPathProvenance source = element.provenance();
+        return new OperationProvenance(
+                index,
+                OperationPhase.RUNTIME_PATH_OPERATION,
+                source.location(),
+                source.function(),
+                source.cpgNodeIds(),
+                source.diagnosticCode(),
+                explanation);
+    }
+
+    private static MemoryOrigin objectOrigin(ExtractedCpgPath.Declaration declaration) {
+        return switch (declaration.storage()) {
+            case AUTOMATIC -> MemoryOrigin.AUTOMATIC;
+            case STATIC -> MemoryOrigin.STATIC;
+            case UNKNOWN -> MemoryOrigin.UNKNOWN;
+        };
     }
 
     private static Map<String, List<CpgPathElement>> mentions(
@@ -506,6 +634,7 @@ public final class CpgToPathTranslator {
         switch (expression) {
             case CpgExpression.SymbolRef(var symbolId) -> result.add(symbolId);
             case CpgExpression.FieldRef field -> result.add(field.baseSymbolId());
+            case CpgExpression.AddressOf(var symbolId) -> result.add(symbolId);
             case CpgExpression.Binary binary -> {
                 collectExpressionUses(binary.left(), result);
                 collectExpressionUses(binary.right(), result);
@@ -542,6 +671,7 @@ public final class CpgToPathTranslator {
                 collectFieldAccesses(binary.right(), access, result);
             }
             case CpgExpression.SymbolRef ignored -> {}
+            case CpgExpression.AddressOf ignored -> {}
             case CpgExpression.NullLiteral ignored -> {}
             case CpgExpression.IntegerLiteral ignored -> {}
         }
@@ -739,6 +869,8 @@ public final class CpgToPathTranslator {
                 yield declared.kind() == FieldModel.Kind.POINTER
                         ? AliasNode.field(field.baseSymbolId(), field.fieldName()) : null;
             }
+            case CpgExpression.AddressOf(var symbolId) ->
+                    context.objects().containsKey(symbolId) ? AliasNode.symbol(symbolId) : null;
             case CpgExpression.NullLiteral ignored -> null;
             case CpgExpression.IntegerLiteral ignored -> null;
             case CpgExpression.Binary ignored -> null;
@@ -943,6 +1075,8 @@ public final class CpgToPathTranslator {
         return switch (expression) {
             case CpgExpression.SymbolRef(var symbolId) ->
                     renderPointerSymbol(symbolId, context, element);
+            case CpgExpression.AddressOf(var symbolId) ->
+                    renderObjectSymbol(symbolId, context, element);
             case CpgExpression.NullLiteral ignored -> "NULL";
             case CpgExpression.FieldRef field ->
                     renderField(field, context, element, FieldModel.Kind.POINTER);
@@ -975,6 +1109,7 @@ public final class CpgToPathTranslator {
                 }
                 yield declared.kind() == FieldModel.Kind.POINTER;
             }
+            case CpgExpression.AddressOf(var symbolId) -> context.objects().containsKey(symbolId);
             case CpgExpression.NullLiteral ignored -> true;
             case CpgExpression.IntegerLiteral ignored -> false;
             case CpgExpression.Binary ignored -> false;
@@ -996,7 +1131,9 @@ public final class CpgToPathTranslator {
             CpgPathElement element,
             FieldModel.Kind expectedKind) {
         CpgNode.Symbol base = resolveSymbol(field.baseSymbolId(), context, element);
-        requirePointer(base, context, element);
+        if (!context.objects().containsKey(base.id())) {
+            requirePointer(base, context, element);
+        }
         if (!field.ownerTypeId().equals(context.rootTypeId())) {
             throw unsupported(Reason.UNSUPPORTED_FIELD_ACCESS, element,
                     "field owner type " + field.ownerTypeId()
@@ -1013,6 +1150,18 @@ public final class CpgToPathTranslator {
                     "field " + field.fieldName() + " is not " + expectedKind);
         }
         return base.name() + "." + field.fieldName();
+    }
+
+    private static String renderObjectSymbol(
+            String symbolId,
+            Context context,
+            CpgPathElement element) {
+        CpgNode.Symbol symbol = resolveSymbol(symbolId, context, element);
+        if (!context.objects().containsKey(symbolId)) {
+            throw unsupported(Reason.UNSUPPORTED_POINTER_OPERATION, element,
+                    "address of " + symbolId + " is not the address of a declared local object");
+        }
+        return symbol.name();
     }
 
     private static CpgNode.Symbol resolveSymbol(
@@ -1085,6 +1234,24 @@ public final class CpgToPathTranslator {
                 source.cpgNodeIds(),
                 source.diagnosticCode(),
                 explanation(element, operation));
+    }
+
+    private static OperationProvenance toObjectProvenance(
+            int index,
+            CpgPathElement element,
+            CpgNode.Symbol object) {
+        CpgPathProvenance source = element.provenance();
+        var nodeIds = new ArrayList<String>(source.cpgNodeIds().size() + 1);
+        nodeIds.add(object.declarationId());
+        nodeIds.addAll(source.cpgNodeIds());
+        return new OperationProvenance(
+                index,
+                OperationPhase.RUNTIME_PATH_OPERATION,
+                source.location(),
+                source.function(),
+                nodeIds,
+                source.diagnosticCode(),
+                "declaration of local object '" + object.name() + "' before " + element.nodeId());
     }
 
     private static OperationProvenance toDeclarationProvenance(
@@ -1211,6 +1378,8 @@ public final class CpgToPathTranslator {
             CpgNode.Symbol entryPointer,
             String rootTypeId,
             Map<String, List<CpgNode.Symbol>> declarationsBefore,
+            Map<String, ExtractedCpgPath.Declaration> objects,
+            Map<String, List<CpgNode.Symbol>> objectsBefore,
             Map<String, List<CpgPathElement>> mentions,
             ExtractedCpgPath path) {}
 

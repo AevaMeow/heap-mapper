@@ -159,6 +159,8 @@ public record CpgSlice(
                 requireSymbol(symbols, baseSymbolId, "field expression");
                 requireField(types, ownerTypeId, fieldName);
             }
+            case CpgExpression.AddressOf(var symbolId) ->
+                    requireSymbol(symbols, symbolId, "address-of expression");
             case CpgExpression.Binary(var ignored, var left, var right) -> {
                 validateExpression(left, symbols, types);
                 validateExpression(right, symbols, types);

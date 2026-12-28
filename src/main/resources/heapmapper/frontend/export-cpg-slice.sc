@@ -23,6 +23,23 @@ def isBuiltin(typeName: String): Boolean = Set(
 def isFunctionPointer(typeName: String): Boolean =
   typeName.contains("(*)") || typeName.matches(".*\\(\\*[^)]*\\).*")
 
+def isFieldAccess(call: Call): Boolean =
+  call.name == "<operator>.indirectFieldAccess" || call.name == "<operator>.fieldAccess"
+
+def isAddressOf(call: Call): Boolean = call.name == "<operator>.addressOf"
+
+def isLocalObjectBase(identifier: Identifier, locals: List[Local]): Boolean = {
+  val ids = identifier.refsTo.id.toSet
+  locals.exists(local => ids.contains(local.id) && pointerDepth(local.typeFullName) == 0 &&
+    !isBuiltin(local.typeFullName) && !isFunctionPointer(local.typeFullName))
+}
+
+def isLocalObjectFieldAccess(call: Call, locals: List[Local]): Boolean =
+  call.name == "<operator>.fieldAccess" && call.argument.l.size == 2 && (call.argument.head match {
+    case identifier: Identifier => isLocalObjectBase(identifier, locals)
+    case _ => false
+  })
+
 def isNullIdentifier(identifier: Identifier): Boolean =
   identifier.name == "NULL" && identifier.code == "<unknown> NULL"
 
@@ -223,7 +240,7 @@ def expression(
       "left" -> expression(arguments.head, parameters, locals, declarations),
       "right" -> expression(arguments(1), parameters, locals, declarations)
     )
-  case call: Call if call.name == "<operator>.indirectFieldAccess" =>
+  case call: Call if isFieldAccess(call) =>
     val (base, fieldName, ownerType, resultType) =
       directField(call, parameters, locals, declarations)
     Obj(
@@ -233,6 +250,16 @@ def expression(
       "owner_type_id" -> Str(ownerType),
       "result_type_id" -> Str(resultType)
     )
+  case call: Call if isAddressOf(call) =>
+    val arguments = call.argument.l
+    if (arguments.size != 1) fail(s"address-of has ${arguments.size} operands")
+    arguments.head match {
+      case identifier: Identifier =>
+        Obj("kind" -> Str("ADDRESS_OF"), "symbol_id" -> Str(symbolId(
+          declarationFor(identifier, parameters, locals)
+        )))
+      case other => fail(s"address of '${other.code}' is not a symbol")
+    }
   case other => fail(s"unsupported expression '${other.code}' (${other.label})")
 }
 
@@ -252,17 +279,20 @@ def definedIdentifiers(value: Expression): List[Identifier] = value match {
   case _ => List.empty
 }
 
-def writtenFields(value: Expression): List[Call] = value match {
+def writtenFields(value: Expression, locals: List[Local]): List[Call] = value match {
   case assignment: Call if assignment.name == "<operator>.assignment" =>
     assignment.argument.headOption.toList.collect {
       case field: Call if field.name == "<operator>.indirectFieldAccess" => field
+      case field: Call if isLocalObjectFieldAccess(field, locals) => field
     }
   case _ => List.empty
 }
 
-def readFields(value: Expression): List[Call] = {
-  val writtenIds = writtenFields(value).map(_.id).toSet
-  value.ast.isCall.nameExact("<operator>.indirectFieldAccess").l
+def readFields(value: Expression, locals: List[Local]): List[Call] = {
+  val writtenIds = writtenFields(value, locals).map(_.id).toSet
+  value.ast.isCall.l
+    .filter(field => field.name == "<operator>.indirectFieldAccess" ||
+      isLocalObjectFieldAccess(field, locals))
     .filterNot(field => writtenIds.contains(field.id))
 }
 
@@ -272,7 +302,10 @@ def fieldAccesses(
   locals: List[Local],
   declarations: List[TypeDecl]
 ): List[Obj] =
-  value.ast.isCall.nameExact("<operator>.indirectFieldAccess").l.map { call =>
+  value.ast.isCall.l
+    .filter(field => field.name == "<operator>.indirectFieldAccess" ||
+      isLocalObjectFieldAccess(field, locals))
+    .map { call =>
     val (base, fieldName, ownerType, resultType) =
       directField(call, parameters, locals, declarations)
     val write = value match {
@@ -320,14 +353,16 @@ def allocationCall(value: Call): Option[Call] = {
   }
 }
 
-def supportedStructuredExpression(value: Expression): Boolean = value match {
+def supportedStructuredExpression(value: Expression, locals: List[Local]): Boolean = value match {
   case _: Identifier | _: Literal => true
   case call: Call if call.name == "<operator>.indirectFieldAccess" =>
     call.argument.l.size == 2 && call.argument.headOption.exists(_.isInstanceOf[Identifier])
+  case call: Call if isAddressOf(call) =>
+    call.argument.l.size == 1 && call.argument.headOption.exists(_.isInstanceOf[Identifier])
   case call: Call if call.name == "<operator>.equals" || call.name == "<operator>.notEquals" =>
     val arguments = call.argument.l
-    arguments.size == 2 && arguments.forall(supportedStructuredExpression)
-  case _ => false
+    arguments.size == 2 && arguments.forall(supportedStructuredExpression(_, locals))
+  case call: Call => isLocalObjectFieldAccess(call, locals)
 }
 
 def hasDirectSymbolArgument(value: Call): Boolean = {
@@ -336,7 +371,7 @@ def hasDirectSymbolArgument(value: Call): Boolean = {
     !isNullIdentifier(arguments.head.asInstanceOf[Identifier])
 }
 
-def exportedKind(value: Call, targetId: Long): String = {
+def exportedKind(value: Call, targetId: Long, locals: List[Local]): String = {
   if (value.id == targetId) "TARGET"
   else if (value.name == "<operator>.equals" || value.name == "<operator>.notEquals") "CONTROL"
   else if (allocationCall(value).nonEmpty && value.argument.headOption.exists(_.isInstanceOf[Identifier]))
@@ -345,11 +380,12 @@ def exportedKind(value: Call, targetId: Long): String = {
   else if (value.name == "free") "OTHER"
   else if (value.name == "<operator>.assignment") {
     val arguments = value.argument.l
-    val supportedSource = arguments.lift(1).exists(supportedStructuredExpression)
+    val supportedSource = arguments.lift(1).exists(supportedStructuredExpression(_, locals))
     arguments.headOption match {
       case Some(_: Identifier) if supportedSource => "ASSIGNMENT"
       case Some(field: Call)
-          if field.name == "<operator>.indirectFieldAccess" && supportedSource => "FIELD_WRITE"
+          if (field.name == "<operator>.indirectFieldAccess" ||
+            isLocalObjectFieldAccess(field, locals)) && supportedSource => "FIELD_WRITE"
       case _ => "OTHER"
     }
   }
@@ -368,8 +404,9 @@ def node(
 ): Obj = {
   val line = value.lineNumber.getOrElse(fail(s"node '${value.code}' has no source line"))
   val resultType = value match {
-    case call: Call if call.name == "<operator>.indirectFieldAccess" =>
+    case call: Call if isFieldAccess(call) =>
       directField(call, parameters, locals, declarations)._4
+    case call: Call if isAddressOf(call) => "unresolved:ANY"
     case _: Call if kind == "CONTROL" => "builtin:bool"
     case call: Call if call.name == "<operator>.assignment" =>
       call.argument.headOption match {
@@ -378,7 +415,7 @@ def node(
             declarationType(declarationFor(identifier, parameters, locals)),
             declarations
           )
-        case Some(field: Call) if field.name == "<operator>.indirectFieldAccess" =>
+        case Some(field: Call) if isFieldAccess(field) =>
           directField(field, parameters, locals, declarations)._4
         case _ => semanticTypeId(call.typeFullName, declarations)
       }
@@ -607,7 +644,7 @@ def fieldJson(
       .map { operation =>
         node(
           operation,
-          exportedKind(operation, target.id),
+          exportedKind(operation, target.id, methodLocals),
           sourceFile,
           parameters,
           methodLocals,
@@ -669,12 +706,12 @@ def fieldJson(
     }
   }.distinct.sortBy(edge => (edge._1, edge._2, edge._3))
   val fieldDataEdges = operations.flatMap { producer =>
-    writtenFields(producer).flatMap { definition =>
+    writtenFields(producer, methodLocals).flatMap { definition =>
       val (base, fieldName, _, _) = directField(
         definition, parameters, methodLocals, declarations
       )
       operations.filterNot(_.id == producer.id).flatMap { consumer =>
-        val matchingReads = readFields(consumer).filter { read =>
+        val matchingReads = readFields(consumer, methodLocals).filter { read =>
           val (readBase, readField, _, _) = directField(
             read, parameters, methodLocals, declarations
           )
