@@ -126,9 +126,11 @@ public final class GeneratedTestDataBuilder {
         }
         PathOperation targetOperation = path.document().operations().get(lastIndex);
         if (!(targetOperation instanceof PathOperation.Deref)
-                && !(targetOperation instanceof PathOperation.Free)) {
+                && !(targetOperation instanceof PathOperation.Free)
+                && !(targetOperation instanceof PathOperation.Delete)
+                && !(targetOperation instanceof PathOperation.DeleteArray)) {
             throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
-                    "target operation must be a dereference or free", path, lastIndex);
+                    "target operation must be a dereference or a deallocation", path, lastIndex);
         }
 
         var preflight = new PointerPreflight();
@@ -143,6 +145,15 @@ public final class GeneratedTestDataBuilder {
             previous = phase;
             switch (operation) {
                 case PathOperation.Malloc ignored -> throw failure(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "runtime allocation cannot be projected to the initial heap", path, index);
+                case PathOperation.Calloc ignored -> throw failure(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "runtime allocation cannot be projected to the initial heap", path, index);
+                case PathOperation.New ignored -> throw failure(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "runtime allocation cannot be projected to the initial heap", path, index);
+                case PathOperation.NewArray ignored -> throw failure(
                         Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
                         "runtime allocation cannot be projected to the initial heap", path, index);
                 case PathOperation.Assign(var lhs, var rhs) -> {
@@ -174,6 +185,24 @@ public final class GeneratedTestDataBuilder {
                             && phase != OperationPhase.TARGET_OPERATION) {
                         throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
                                 "free is supported only as a runtime or target operation",
+                                path, index);
+                    }
+                    preflight.markKnown(normalize(variable));
+                }
+                case PathOperation.Delete(var variable) -> {
+                    if (phase != OperationPhase.RUNTIME_PATH_OPERATION
+                            && phase != OperationPhase.TARGET_OPERATION) {
+                        throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
+                                "delete is supported only as a runtime or target operation",
+                                path, index);
+                    }
+                    preflight.markKnown(normalize(variable));
+                }
+                case PathOperation.DeleteArray(var variable) -> {
+                    if (phase != OperationPhase.RUNTIME_PATH_OPERATION
+                            && phase != OperationPhase.TARGET_OPERATION) {
+                        throw failure(Reason.UNSUPPORTED_OPERATION_PHASE,
+                                "delete[] is supported only as a runtime or target operation",
                                 path, index);
                     }
                     preflight.markKnown(normalize(variable));

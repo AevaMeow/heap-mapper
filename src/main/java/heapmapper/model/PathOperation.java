@@ -7,7 +7,9 @@ public sealed interface PathOperation
         permits PathOperation.Constraint, PathOperation.Assign,
                 PathOperation.Malloc, PathOperation.Free, PathOperation.Deref,
                 PathOperation.Declare, PathOperation.AddrOf,
-                PathOperation.EnterScope, PathOperation.LeaveScope {
+                PathOperation.EnterScope, PathOperation.LeaveScope,
+                PathOperation.Calloc, PathOperation.New, PathOperation.NewArray,
+                PathOperation.Delete, PathOperation.DeleteArray {
 
     Pattern C_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
@@ -18,6 +20,16 @@ public sealed interface PathOperation
     record Malloc(String var) implements PathOperation {}
 
     record Free(String var) implements PathOperation {}
+
+    record Calloc(String var) implements PathOperation {}
+
+    record New(String var) implements PathOperation {}
+
+    record NewArray(String var) implements PathOperation {}
+
+    record Delete(String var) implements PathOperation {}
+
+    record DeleteArray(String var) implements PathOperation {}
 
     record Deref(String expr) implements PathOperation {}
 

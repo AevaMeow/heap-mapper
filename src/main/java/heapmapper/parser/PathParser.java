@@ -92,6 +92,11 @@ public final class PathParser {
                     requiredString(item, "lhs"), requiredString(item, "rhs"));
             case "malloc"     -> new PathOperation.Malloc(requiredString(item, "var"));
             case "free"       -> new PathOperation.Free(requiredString(item, "var"));
+            case "calloc"     -> new PathOperation.Calloc(requiredString(item, "var"));
+            case "new"        -> new PathOperation.New(requiredString(item, "var"));
+            case "new[]"      -> new PathOperation.NewArray(requiredString(item, "var"));
+            case "delete"     -> new PathOperation.Delete(requiredString(item, "var"));
+            case "delete[]"   -> new PathOperation.DeleteArray(requiredString(item, "var"));
             case "deref"      -> new PathOperation.Deref(requiredString(item, "expr"));
             case "declare"    -> new PathOperation.Declare(
                     requiredString(item, "var"), declarationState(requiredString(item, "state")));

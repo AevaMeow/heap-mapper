@@ -4,6 +4,7 @@ import heapmapper.extractor.ExtractedPath;
 import heapmapper.extractor.OperationPhase;
 import heapmapper.extractor.OperationProvenance;
 import heapmapper.mapper.AddressMapper;
+import heapmapper.model.AllocationFamily;
 import heapmapper.model.InfeasiblePathException;
 import heapmapper.model.MappingResult;
 
@@ -19,7 +20,12 @@ public final class GeneratedTestDataGenerator {
     private final GeneratedTestDataValidator validator = new GeneratedTestDataValidator();
 
     public TestDataGenerationResult generate(ExtractedPath path) {
+        return generate(path, AllocationFamily.MALLOC);
+    }
+
+    public TestDataGenerationResult generate(ExtractedPath path, AllocationFamily inputFamily) {
         Objects.requireNonNull(path, "extracted path");
+        Objects.requireNonNull(inputFamily, "input allocation family");
         try {
             builder.validateSupportedPath(path);
         } catch (GeneratedTestDataException failure) {
@@ -30,7 +36,8 @@ public final class GeneratedTestDataGenerator {
             mapping = new AddressMapper(
                     path.document().entryPointer(),
                     path.document().targetFunction(),
-                    path.document().structure())
+                    path.document().structure(),
+                    inputFamily)
                     .processPath(path.document().operations(), phases(path));
         } catch (InfeasiblePathException infeasible) {
             Integer index = infeasible.operationIndex();

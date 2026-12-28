@@ -66,7 +66,8 @@ final class InputStructureValidator {
 
     static void validateGeneratedStructure(
             GeneratedTestData data,
-            Map<String, GeneratedTestData.HeapObject> objects) {
+            Map<String, GeneratedTestData.HeapObject> objects,
+            AllocationFamily inputFamily) {
         Map<String, Integer> addresses = new HashMap<>();
         objects.keySet().stream().sorted().forEach(id -> addresses.put(id, addresses.size() + 1));
         Map<Integer, String> identifiers = new HashMap<>();
@@ -82,7 +83,7 @@ final class InputStructureValidator {
         }
         Map<Integer, MemoryObject> snapshot = new LinkedHashMap<>();
         objects.forEach((id, object) -> snapshot.put(
-                addresses.get(id), typedObject(addresses, object)));
+                addresses.get(id), typedObject(addresses, object, inputFamily)));
         Snapshot analysed = ReachabilityAnalyzer.analyse(data.structure(), snapshot, roots);
         if (analysed instanceof Snapshot.Inconclusive inconclusive) {
             throw new GeneratedTestDataException(Reason.DANGLING_INPUT_REFERENCE,
@@ -182,7 +183,8 @@ final class InputStructureValidator {
 
     private static MemoryObject typedObject(
             Map<String, Integer> addresses,
-            GeneratedTestData.HeapObject object) {
+            GeneratedTestData.HeapObject object,
+            AllocationFamily inputFamily) {
         Map<String, PointerValue> links = new LinkedHashMap<>();
         object.pointerFields().forEach((field, value) -> {
             if (value instanceof GeneratedTestData.NullPointer) {
@@ -196,7 +198,7 @@ final class InputStructureValidator {
             }
             links.put(field, new PointerValue.KnownPtr(target));
         });
-        return new MemoryObject(addresses.get(object.id()), MemoryOrigin.HEAP, AllocationFamily.MALLOC,
+        return new MemoryObject(addresses.get(object.id()), MemoryOrigin.HEAP, inputFamily,
                 LifetimeState.LIVE, null, true, links, Map.of());
     }
 

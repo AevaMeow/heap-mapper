@@ -62,6 +62,12 @@ public final class PathViolationException extends RuntimeException {
                 "double free of pointer " + name);
     }
 
+    public static PathViolationException doubleDeallocation(String name, String operation) {
+        return new PathViolationException(
+                ViolationKind.DOUBLE_FREE,
+                "double " + operation + " of pointer " + name);
+    }
+
     public static PathViolationException uninitializedPointerUse(String name) {
         return new PathViolationException(
                 ViolationKind.UNINITIALIZED_POINTER_USE,

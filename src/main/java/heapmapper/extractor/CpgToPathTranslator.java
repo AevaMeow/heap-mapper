@@ -1319,6 +1319,16 @@ public final class CpgToPathTranslator {
                     "the translator does not produce scope entries");
             case PathOperation.LeaveScope ignored -> throw new IllegalStateException(
                     "the translator does not produce scope exits");
+            case PathOperation.Calloc ignored -> throw new IllegalStateException(
+                    "the translator does not produce calloc");
+            case PathOperation.New ignored -> throw new IllegalStateException(
+                    "the translator does not produce new");
+            case PathOperation.NewArray ignored -> throw new IllegalStateException(
+                    "the translator does not produce new[]");
+            case PathOperation.Delete ignored -> throw new IllegalStateException(
+                    "the translator does not produce delete");
+            case PathOperation.DeleteArray ignored -> throw new IllegalStateException(
+                    "the translator does not produce delete[]");
         };
     }
 

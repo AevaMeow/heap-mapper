@@ -20,6 +20,7 @@ public final class AddressMapper {
     private final String rootVariable;
     private final String targetFunction;
     private final StructureModel structure;
+    private final AllocationFamily inputFamily;
 
     private final Map<String, PointerValue> env = new LinkedHashMap<>();
     private final Map<Integer, MemoryObject> objects = new LinkedHashMap<>();
@@ -52,9 +53,23 @@ public final class AddressMapper {
             String rootVariable,
             String targetFunction,
             StructureModel structure) {
+        this(rootVariable, targetFunction, structure, AllocationFamily.MALLOC);
+    }
+
+    public AddressMapper(
+            String rootVariable,
+            String targetFunction,
+            StructureModel structure,
+            AllocationFamily inputFamily) {
         this.rootVariable = rootVariable;
         this.targetFunction = targetFunction;
         this.structure = Objects.requireNonNull(structure, "structure");
+        this.inputFamily = Objects.requireNonNull(inputFamily, "input allocation family");
+        if (inputFamily != AllocationFamily.MALLOC && inputFamily != AllocationFamily.NEW_SCALAR) {
+            throw new IllegalArgumentException(
+                    "input objects must have the MALLOC or NEW_SCALAR allocation family: "
+                            + inputFamily);
+        }
         scopes.push(new Scope());
     }
 
@@ -92,8 +107,18 @@ public final class AddressMapper {
             case PathOperation.Constraint(var expr) -> applyConstraint(expr);
             case PathOperation.Assign(var lhs, var rhs) -> assign(lhs, rhs, executed);
             case PathOperation.Malloc(var v) -> defineVariable(
-                    v, new PointerValue.KnownPtr(newAddress(false)));
-            case PathOperation.Free(var v) -> free(v);
+                    v, new PointerValue.KnownPtr(allocate(v, AllocationFamily.MALLOC, false)));
+            case PathOperation.Calloc(var v) -> defineVariable(
+                    v, new PointerValue.KnownPtr(allocate(v, AllocationFamily.MALLOC, true)));
+            case PathOperation.New(var v) -> defineVariable(
+                    v, new PointerValue.KnownPtr(allocate(v, AllocationFamily.NEW_SCALAR, false)));
+            case PathOperation.NewArray(var v) -> defineVariable(
+                    v, new PointerValue.KnownPtr(allocate(v, AllocationFamily.NEW_ARRAY, false)));
+            case PathOperation.Free(var v) -> deallocate(v, AllocationFamily.MALLOC, "free");
+            case PathOperation.Delete(var v) ->
+                    deallocate(v, AllocationFamily.NEW_SCALAR, "delete");
+            case PathOperation.DeleteArray(var v) ->
+                    deallocate(v, AllocationFamily.NEW_ARRAY, "delete[]");
             case PathOperation.Deref(var expr) -> dereference(expr);
             case PathOperation.Declare(var v, var initial) -> declare(v, initial);
             case PathOperation.AddrOf(var v, var origin) -> addrOf(v, origin);
@@ -225,7 +250,7 @@ public final class AddressMapper {
             case Term.VarTerm(var name) -> {
                 PointerValue value = requireInitialized(readPointer(rhs, true), rhsExpr);
                 if (value instanceof PointerValue.UnknownPtr) {
-                    value = new PointerValue.KnownPtr(newAddress(true));
+                    value = new PointerValue.KnownPtr(newAddress());
                     writePointer(rhs, value);
                 }
                 defineVariable(name, value);
@@ -268,30 +293,54 @@ public final class AddressMapper {
                 requireInitialized(readPointer(rhs, false), formatTerm(rhs)), executed);
     }
 
-    private void free(String variable) {
+    private int allocate(String variable, AllocationFamily family, boolean zeroed) {
+        int address = nextAddress++;
+        MemoryObject created = MemoryObject.heap(address, family, false);
+        if (zeroed) {
+            for (FieldModel field : structure.pointerFields()) {
+                created = created.withPointerField(field.name(), new PointerValue.NullPtr());
+            }
+            for (FieldModel field : structure.integerFields()) {
+                created = created.withScalarField(field.name(), 0);
+            }
+        }
+        objects.put(address, created);
+        return address;
+    }
+
+    private void deallocate(String variable, AllocationFamily family, String operation) {
         PointerValue val = getVariableValue(variable);
         if (val instanceof PointerValue.NullPtr) return;
         if (val instanceof PointerValue.UninitializedPtr) {
             throw PathViolationException.uninitializedPointerUse(variable);
         }
         if (val instanceof PointerValue.UnknownPtr) {
-            int addr = newAddress(true);
+            int addr = newAddress();
             setVariable(variable, new PointerValue.KnownPtr(addr));
             val = new PointerValue.KnownPtr(addr);
         }
         int addr = ((PointerValue.KnownPtr) val).address();
         MemoryObject object = Objects.requireNonNull(objects.get(addr), "object " + addr);
         if (object.origin() == MemoryOrigin.AUTOMATIC || object.origin() == MemoryOrigin.STATIC) {
-            throw new IllegalArgumentException("free does not apply to the "
+            throw new IllegalArgumentException(operation + " does not apply to the "
                     + object.origin() + " object " + addr + " referenced by " + variable);
         }
         if (object.origin() == MemoryOrigin.UNKNOWN) {
             throw new IllegalArgumentException(
-                    "free of the object " + addr + " of unknown origin referenced by "
+                    operation + " of the object " + addr + " of unknown origin referenced by "
                             + variable + " is undetermined");
         }
+        if (object.allocationFamily() == AllocationFamily.UNKNOWN) {
+            throw new IllegalArgumentException(operation + " of the object " + addr
+                    + " of unknown allocation family referenced by " + variable
+                    + " is undetermined");
+        }
+        if (object.allocationFamily() != family) {
+            throw new IllegalArgumentException(operation + " does not apply to the "
+                    + object.allocationFamily() + " object " + addr + " referenced by " + variable);
+        }
         if (object.lifetime() == LifetimeState.EXPIRED) {
-            throw PathViolationException.doubleFree(variable);
+            throw PathViolationException.doubleDeallocation(variable, operation);
         }
         objects.put(addr, object.expire(LifetimeEndReason.DEALLOCATED));
         provisionalAddresses.remove(addr);
@@ -345,7 +394,7 @@ public final class AddressMapper {
         PointerValue rv = readPointer(right, false);
 
         if (lv instanceof PointerValue.UnknownPtr && rv instanceof PointerValue.UnknownPtr) {
-            var shared = new PointerValue.KnownPtr(newAddress(true));
+            var shared = new PointerValue.KnownPtr(newAddress());
             writePointer(left,  shared);
             writePointer(right, shared);
         } else if (lv instanceof PointerValue.UnknownPtr) {
@@ -371,14 +420,14 @@ public final class AddressMapper {
 
         if (lv instanceof PointerValue.UnknownPtr) {
             if (rv instanceof PointerValue.UnknownPtr || rv instanceof PointerValue.NullPtr) {
-                writePointer(left, new PointerValue.KnownPtr(newAddress(true)));
+                writePointer(left, new PointerValue.KnownPtr(newAddress()));
             } else {
                 writePointer(left, new PointerValue.KnownPtr(
                         newAddressExcept(((PointerValue.KnownPtr) rv).address())));
             }
         } else if (rv instanceof PointerValue.UnknownPtr) {
             if (lv instanceof PointerValue.NullPtr) {
-                writePointer(right, new PointerValue.KnownPtr(newAddress(true)));
+                writePointer(right, new PointerValue.KnownPtr(newAddress()));
             } else {
                 writePointer(right, new PointerValue.KnownPtr(
                         newAddressExcept(((PointerValue.KnownPtr) lv).address())));
@@ -487,7 +536,7 @@ public final class AddressMapper {
             throw InfeasiblePathException.nullabilityConflict(formatTerm(term));
         }
         if (cur instanceof PointerValue.UnknownPtr) {
-            var addr = new PointerValue.KnownPtr(newAddress(true));
+            var addr = new PointerValue.KnownPtr(newAddress());
             writePointer(term, addr);
             return addr;
         }
@@ -506,7 +555,7 @@ public final class AddressMapper {
                 if (existing != null) yield existing;
                 if (!createMissingField) yield new PointerValue.UnknownPtr();
                 yield storePointerField(baseAddr, baseObject, field,
-                        new PointerValue.KnownPtr(newAddress(true)), false);
+                        new PointerValue.KnownPtr(newAddress()), false);
             }
             case Term.IntTerm(var v) ->
                 throw new IllegalArgumentException("integer term cannot be used as a pointer");
@@ -571,7 +620,7 @@ public final class AddressMapper {
             String base, String field, PointerValue value, boolean executed) {
         structure.requirePointerField(field);
         PointerValue resolved = (value instanceof PointerValue.UnknownPtr)
-                ? new PointerValue.KnownPtr(newAddress(true)) : value;
+                ? new PointerValue.KnownPtr(newAddress()) : value;
         int baseAddr = ensureVariableNonNull(base);
         MemoryObject baseObject = requireLive(baseAddr, base);
         if (!executed) {
@@ -622,7 +671,7 @@ public final class AddressMapper {
     private void setVariable(String variable, PointerValue value) {
         requireInScope(variable);
         PointerValue resolved = (value instanceof PointerValue.UnknownPtr)
-                ? new PointerValue.KnownPtr(newAddress(true)) : value;
+                ? new PointerValue.KnownPtr(newAddress()) : value;
         Set<String>   group  = aliasGroup(variable);
         Set<PointerValue> known = knownValuesFor(group);
         if (known.isEmpty()) {
@@ -696,7 +745,7 @@ public final class AddressMapper {
             throw PathViolationException.nullDereference(variable);
         }
         if (val instanceof PointerValue.UnknownPtr) {
-            int addr = newAddress(true);
+            int addr = newAddress();
             setVariable(variable, new PointerValue.KnownPtr(addr));
             return addr;
         }
@@ -711,20 +760,18 @@ public final class AddressMapper {
         return object;
     }
 
-    private int newAddress(boolean inputNode) {
+    private int newAddress() {
         int addr = nextAddress++;
-        MemoryObject created = MemoryObject.heap(addr, AllocationFamily.MALLOC, inputNode);
+        MemoryObject created = MemoryObject.heap(addr, inputFamily, true);
         objects.put(addr, created);
-        if (inputNode) {
-            entryObjects.put(addr, created);
-            provisionalAddresses.add(addr);
-        }
+        entryObjects.put(addr, created);
+        provisionalAddresses.add(addr);
         return addr;
     }
 
     private int newAddressExcept(int forbidden) {
-        int addr = newAddress(true);
-        if (addr == forbidden) addr = newAddress(true);
+        int addr = newAddress();
+        if (addr == forbidden) addr = newAddress();
         return addr;
     }
 
@@ -768,7 +815,7 @@ public final class AddressMapper {
 
         for (String variable : variables) {
             if (getVariableValue(variable) instanceof PointerValue.UnknownPtr) {
-                setVariable(variable, new PointerValue.KnownPtr(newAddress(true)));
+                setVariable(variable, new PointerValue.KnownPtr(newAddress()));
             }
         }
         checkInequalities();

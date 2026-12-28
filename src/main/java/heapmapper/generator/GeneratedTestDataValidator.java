@@ -2,6 +2,7 @@ package heapmapper.generator;
 
 import heapmapper.extractor.ExtractedPath;
 import heapmapper.extractor.OperationPhase;
+import heapmapper.model.AllocationFamily;
 import heapmapper.model.FieldModel;
 import heapmapper.model.LifetimeState;
 import heapmapper.model.MappingResult;
@@ -47,7 +48,8 @@ public final class GeneratedTestDataValidator {
         Objects.requireNonNull(data, "generated test data");
         Objects.requireNonNull(path, "extracted path");
         Objects.requireNonNull(mapping, "address mapper result");
-        Map<String, GeneratedTestData.HeapObject> objects = validateStructure(data);
+        Map<String, GeneratedTestData.HeapObject> objects = validateStructure(
+                data, inputFamily(mapping));
         validateMetadata(data, path, mapping, objects);
         validateConstraints(data, path, mapping, objects);
         InputStructureValidator.validateEntryConsistency(data, mapping);
@@ -55,7 +57,14 @@ public final class GeneratedTestDataValidator {
 
     public Map<String, GeneratedTestData.HeapObject> validateStructure(
             GeneratedTestData data) {
+        return validateStructure(data, AllocationFamily.MALLOC);
+    }
+
+    public Map<String, GeneratedTestData.HeapObject> validateStructure(
+            GeneratedTestData data,
+            AllocationFamily inputFamily) {
         Objects.requireNonNull(data, "generated test data");
+        Objects.requireNonNull(inputFamily, "input allocation family");
         var objects = new LinkedHashMap<String, GeneratedTestData.HeapObject>();
         Set<String> scalarFields = fieldNames(data.structure().integerFields());
         Set<String> pointerFields = fieldNames(data.structure().pointerFields());
@@ -87,8 +96,15 @@ public final class GeneratedTestDataValidator {
             }
         }
 
-        InputStructureValidator.validateGeneratedStructure(data, objects);
+        InputStructureValidator.validateGeneratedStructure(data, objects, inputFamily);
         return Map.copyOf(objects);
+    }
+
+    private static AllocationFamily inputFamily(MappingResult mapping) {
+        return mapping.inputStructure().values().stream()
+                .map(MemoryObject::allocationFamily)
+                .findFirst()
+                .orElse(AllocationFamily.MALLOC);
     }
 
     private static void validateMetadata(
@@ -389,9 +405,20 @@ public final class GeneratedTestDataValidator {
                         storeField(lhs, rhs, index);
                     }
                 }
-                case PathOperation.Free(var variable) -> free(variable, index);
+                case PathOperation.Free(var variable) -> free(variable, "free", index);
+                case PathOperation.Delete(var variable) -> free(variable, "delete", index);
+                case PathOperation.DeleteArray(var variable) -> free(variable, "delete[]", index);
                 case PathOperation.Deref(var expression) -> dereference(expression, index);
                 case PathOperation.Malloc ignored -> throw unsupported(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "validator cannot replay runtime allocation", path, index);
+                case PathOperation.Calloc ignored -> throw unsupported(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "validator cannot replay runtime allocation", path, index);
+                case PathOperation.New ignored -> throw unsupported(
+                        Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
+                        "validator cannot replay runtime allocation", path, index);
+                case PathOperation.NewArray ignored -> throw unsupported(
                         Reason.RUNTIME_ALLOCATION_UNSUPPORTED,
                         "validator cannot replay runtime allocation", path, index);
                 case PathOperation.Declare(var variable, var initial) -> {
@@ -572,18 +599,32 @@ public final class GeneratedTestDataValidator {
             return new ReplayObject(object, null);
         }
 
-        private void free(String variable, int index) {
-            Object pointer = variableValue(variable, "free argument", index);
+        private void free(String variable, String operation, int index) {
+            Object pointer = variableValue(variable, operation + " argument", index);
             if (pointer instanceof GeneratedTestData.NullPointer) return;
             if (pointer instanceof LocalPointer) {
                 throw invalid(Reason.BACKEND_RESULT_MISMATCH,
-                        "free of the local object behind " + variable + " is not a heap deallocation",
+                        operation + " of the local object behind " + variable
+                                + " is not a heap deallocation",
                         path, index);
             }
             String objectId = ((GeneratedTestData.ObjectReference) pointer).objectId();
+            MemoryObject backend = mapping.object(
+                    data.metadata().witnessPseudoAddresses().get(objectId));
+            AllocationFamily required = switch (operation) {
+                case "free" -> AllocationFamily.MALLOC;
+                case "delete" -> AllocationFamily.NEW_SCALAR;
+                default -> AllocationFamily.NEW_ARRAY;
+            };
+            if (backend == null || backend.allocationFamily() != required) {
+                throw invalid(Reason.BACKEND_RESULT_MISMATCH,
+                        operation + " of the input object " + objectId + " of the "
+                                + (backend == null ? "absent" : backend.allocationFamily().toString())
+                                + " family does not match its allocation family", path, index);
+            }
             if (!freed.add(objectId)) {
                 throw new ReplayViolation(ViolationKind.DOUBLE_FREE, index,
-                        "double free of pointer " + variable);
+                        "double " + operation + " of pointer " + variable);
             }
         }
 

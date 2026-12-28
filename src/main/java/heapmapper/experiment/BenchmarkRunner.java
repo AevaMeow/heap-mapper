@@ -808,6 +808,26 @@ public final class BenchmarkRunner {
                     return OracleSource.unsupported(
                             "pointer declarations are not replayed by the synthetic oracle");
                 }
+                case PathOperation.Calloc(var variable) -> {
+                    return OracleSource.unsupported(
+                            "calloc is not replayed by the synthetic oracle");
+                }
+                case PathOperation.New(var variable) -> {
+                    return OracleSource.unsupported(
+                            "C++ allocation is not replayed by the synthetic oracle");
+                }
+                case PathOperation.NewArray(var variable) -> {
+                    return OracleSource.unsupported(
+                            "C++ array allocation is not replayed by the synthetic oracle");
+                }
+                case PathOperation.Delete(var variable) -> {
+                    return OracleSource.unsupported(
+                            "C++ delete is not replayed by the synthetic oracle");
+                }
+                case PathOperation.DeleteArray(var variable) -> {
+                    return OracleSource.unsupported(
+                            "C++ array delete is not replayed by the synthetic oracle");
+                }
                 case PathOperation.AddrOf(var variable, var origin) -> {
                     return OracleSource.unsupported(
                             "local objects are not replayed by the synthetic oracle");

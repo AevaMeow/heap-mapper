@@ -134,4 +134,44 @@ class ParserSpec extends Specification {
         "an origin"           | ', "var": "local"'
         "a non-blank origin"  | ', "var": "local", "origin": " "'
     }
+    def "parses allocation and deallocation operations of every supported family"() {
+        given:
+        def json = '''
+            [
+              {"op": "malloc", "var": "a"},
+              {"op": "calloc", "var": "b"},
+              {"op": "new", "var": "c"},
+              {"op": "new[]", "var": "d"},
+              {"op": "free", "var": "a"},
+              {"op": "delete", "var": "c"},
+              {"op": "delete[]", "var": "d"}
+            ]
+        '''
+
+        when:
+        def ops = PathParser.parseOperationsFromString(json)
+
+        then:
+        ops == [
+                new PathOperation.Malloc("a"),
+                new PathOperation.Calloc("b"),
+                new PathOperation.New("c"),
+                new PathOperation.NewArray("d"),
+                new PathOperation.Free("a"),
+                new PathOperation.Delete("c"),
+                new PathOperation.DeleteArray("d")
+        ]
+    }
+
+    def "an operation of an unsupported memory manager is rejected by the parser"() {
+        given:
+        def json = '[{"op": "realloc", "var": "a"}]'
+
+        when:
+        PathParser.parseOperationsFromString(json)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message == "unsupported path operation 'realloc'"
+    }
 }

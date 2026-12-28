@@ -15,8 +15,10 @@ import heapmapper.extractor.UnsupportedCpgPathException;
 import heapmapper.extractor.UnsupportedCpgStructureException;
 import heapmapper.extractor.UnsupportedCpgTranslationException;
 import heapmapper.frontend.JoernSliceBatchResult;
+import heapmapper.frontend.SourceLanguage;
 import heapmapper.generator.GeneratedTestDataGenerator;
 import heapmapper.generator.TestDataGenerationResult;
+import heapmapper.model.AllocationFamily;
 import heapmapper.model.StructureModel;
 import heapmapper.pipeline.SourceTargetBatchResult.Artifacts;
 import heapmapper.pipeline.SourceTargetBatchResult.GeneratedStructureSize;
@@ -141,7 +143,7 @@ public final class SourceTargetBatchOrchestrator {
 
         TestDataGenerationResult generation;
         try {
-            generation = generator.generate(translated);
+            generation = generator.generate(translated, inputFamily(slice));
         } catch (RuntimeException technical) {
             return unexpected(target, Stage.TRANSLATION, Stage.GENERATION,
                     technical, artifacts, started);
@@ -190,6 +192,11 @@ public final class SourceTargetBatchOrchestrator {
                 : error.getClass().getSimpleName() + ": " + error.getMessage();
         return failure(target, Status.TECHNICAL_FAILURE, lastSuccessful, failed,
                 "UNEXPECTED_EXCEPTION", message, artifacts, started);
+    }
+
+    private static AllocationFamily inputFamily(CpgSlice slice) {
+        return SourceLanguage.detect(Path.of(slice.method().location().file()))
+                .inputAllocationFamily();
     }
 
     private DeclarationFacts declarationFacts(CpgSlice slice) throws IOException {

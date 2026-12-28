@@ -1,5 +1,7 @@
 package heapmapper.frontend;
 
+import heapmapper.model.AllocationFamily;
+
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
@@ -31,6 +33,10 @@ public enum SourceLanguage {
         throw new IllegalArgumentException(
                 "unsupported source extension '" + display + "' for " + path
                         + "; expected one of " + SUPPORTED_EXTENSIONS);
+    }
+
+    public AllocationFamily inputAllocationFamily() {
+        return this == C ? AllocationFamily.MALLOC : AllocationFamily.NEW_SCALAR;
     }
 
     public static SourceLanguage detect(List<Path> sources) {
