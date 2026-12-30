@@ -15,6 +15,7 @@ public final class MappingResult {
     private final ViolationKind violationKind;
     private final String diagnostic;
     private final Integer terminalOperationIndex;
+    private final PointerValue entryPointer;
 
     public MappingResult(
             Map<Integer, MemoryObject> objects,
@@ -44,6 +45,23 @@ public final class MappingResult {
             ViolationKind violationKind,
             String diagnostic,
             Integer terminalOperationIndex) {
+        this(objects, inputStructure, variables, constraints, targetFunction, rootVariable,
+                structure, status, violationKind, diagnostic, terminalOperationIndex, null);
+    }
+
+    public MappingResult(
+            Map<Integer, MemoryObject> objects,
+            Map<Integer, MemoryObject> inputStructure,
+            Map<String, PointerValue> variables,
+            List<String> constraints,
+            String targetFunction,
+            String rootVariable,
+            StructureModel structure,
+            ResultStatus status,
+            ViolationKind violationKind,
+            String diagnostic,
+            Integer terminalOperationIndex,
+            PointerValue entryPointer) {
         this.objects = copyObjects(objects);
         this.inputStructure = copyInputStructure(this.objects, inputStructure);
         this.variables = copyVariables(variables);
@@ -55,6 +73,7 @@ public final class MappingResult {
         this.violationKind = violationKind;
         this.diagnostic = diagnostic == null ? "" : diagnostic;
         this.terminalOperationIndex = terminalOperationIndex;
+        this.entryPointer = entryPointer;
         if (status == ResultStatus.VIOLATION && violationKind == null) {
             throw new IllegalArgumentException("VIOLATION result requires a violation kind");
         }
@@ -96,6 +115,7 @@ public final class MappingResult {
     public ViolationKind violationKind()                { return violationKind; }
     public String diagnostic()                          { return diagnostic; }
     public Integer terminalOperationIndex()             { return terminalOperationIndex; }
+    public PointerValue entryPointer()                  { return entryPointer; }
 
     public Map<Integer, Map<String, Integer>> pointerLinks() {
         var result = new TreeMap<Integer, Map<String, Integer>>();

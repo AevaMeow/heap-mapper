@@ -34,6 +34,9 @@ public final class AddressMapper {
     private final Set<Set<String>> inequalities = new HashSet<>();
     private final Deque<Scope> scopes = new ArrayDeque<>();
     private final Set<String> outOfScope = new HashSet<>();
+    private PointerValue entryPointer;
+    private boolean entryPointerRecorded;
+    private boolean entryPointerObscured;
 
     private int nextAddress = 1;
     private ResultStatus resultStatus = ResultStatus.SAFE;
@@ -144,6 +147,7 @@ public final class AddressMapper {
         declaredVariables.add(variable);
         outOfScope.remove(variable);
         env.put(variable, new PointerValue.KnownPtr(address));
+        obscureEntryPointer(variable);
     }
 
     private MemoryObject automaticObject(int address) {
@@ -183,6 +187,20 @@ public final class AddressMapper {
         declaredVariables.add(variable);
         outOfScope.remove(variable);
         env.put(variable, initial);
+        obscureEntryPointer(variable);
+    }
+
+    private void recordEntryPointer(String variable) {
+        if (entryPointerRecorded || entryPointerObscured || !variable.equals(rootVariable)) return;
+        PointerValue value = env.get(variable);
+        if (value == null || isUndetermined(value)) return;
+        entryPointerRecorded = true;
+        entryPointer = value;
+    }
+
+    private void obscureEntryPointer(String variable) {
+        if (entryPointerRecorded || !variable.equals(rootVariable)) return;
+        entryPointerObscured = true;
     }
 
     private void requireDeclarable(String variable, String what) {
@@ -494,6 +512,9 @@ public final class AddressMapper {
         entryObjects.remove(drop);
         provisionalAddresses.remove(drop);
         PointerValue replacement = new PointerValue.KnownPtr(keep);
+        if (entryPointer instanceof PointerValue.KnownPtr known && known.address() == drop) {
+            entryPointer = replacement;
+        }
         env.replaceAll((name, value) ->
                 value instanceof PointerValue.KnownPtr known && known.address() == drop
                         ? replacement : value);
@@ -689,6 +710,7 @@ public final class AddressMapper {
         requireInScope(variable);
         detach(variable);
         env.put(variable, value);
+        obscureEntryPointer(variable);
     }
 
     private void detach(String variable) {
@@ -709,7 +731,10 @@ public final class AddressMapper {
     }
 
     private void setAliasGroupValue(Set<String> group, PointerValue value) {
-        for (String name : group) env.put(name, value);
+        for (String name : group) {
+            env.put(name, value);
+            recordEntryPointer(name);
+        }
     }
 
     private PointerValue getVariableValue(String variable) {
@@ -859,6 +884,7 @@ public final class AddressMapper {
         return new MappingResult(
                 objects, entryObjects, env, constraints,
                 targetFunction, rootVariable, structure,
-                resultStatus, violationKind, diagnostic, terminalOperationIndex);
+                resultStatus, violationKind, diagnostic, terminalOperationIndex,
+                entryPointerRecorded ? entryPointer : null);
     }
 }

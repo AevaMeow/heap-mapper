@@ -10,11 +10,16 @@ import heapmapper.frontend.JoernSessionMetrics;
 import heapmapper.frontend.JoernSourceFrontend;
 import heapmapper.frontend.JoernSourceSession;
 import heapmapper.frontend.SourceLanguage;
+import heapmapper.model.MappingResult;
 import heapmapper.pipeline.SourceTargetBatchOrchestrator;
 import heapmapper.pipeline.SourceTargetBatchResult;
 import heapmapper.pipeline.SourceTargetBatchResult.Stage;
 import heapmapper.pipeline.SourceTargetExecutionOrchestrator;
 import heapmapper.pipeline.SourceTargetExecutionResult;
+import heapmapper.reachability.ReachabilityAnalyzer;
+import heapmapper.reachability.ReachabilityChange;
+import heapmapper.reachability.ReachabilityChange.Roots;
+import heapmapper.reachability.ReachabilityChangeAnalyzer;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -221,9 +226,55 @@ final class AnalyzeSourceCommand {
             target.put("preparation", preparationReport(prepared));
             target.put("execution", executed == null ? null : executionReport(executed));
             if (export != null) target.put("artifacts", export.status(prepared.target()));
+            if (prepared.artifacts() != null && prepared.artifacts().mappingResult() != null) {
+                target.put("reachability_at_target",
+                        reachabilityReport(prepared.artifacts().mappingResult()));
+            }
             results.add(target);
         }
         return results;
+    }
+
+    private static Map<String, Object> reachabilityReport(MappingResult mapping) {
+        var report = new LinkedHashMap<String, Object>();
+        report.put("point", ReachabilityChange.TARGET_POINT);
+        report.put("moment", ReachabilityChange.TARGET_MOMENT);
+        report.put("basis", ReachabilityChange.MAPPER_STATE);
+        report.put("entry_root",
+                policyReport(ReachabilityChangeAnalyzer.analyse(mapping, Roots.ENTRY_ROOT)));
+        report.put("function_state",
+                policyReport(ReachabilityChangeAnalyzer.analyse(mapping, Roots.FUNCTION_STATE)));
+        return report;
+    }
+
+    private static Map<String, Object> policyReport(ReachabilityChange change) {
+        var report = new LinkedHashMap<String, Object>();
+        report.put("status", change.status().name());
+        report.put("roots_before", change.rootsBefore());
+        report.put("roots_at_target", change.rootsAtTarget());
+        report.put("reachable_before", change.before() == null ? null : change.before().reachable());
+        report.put("reachable_at_target", change.atTarget() == null ? null : change.atTarget().reachable());
+        report.put("expired_at_target", change.atTarget() == null ? null : change.atTarget().expired());
+        report.put("stayed_reachable", change.addresses(change.stayedReachable()));
+        report.put("became_unreachable", change.addresses(change.becameUnreachable()));
+        report.put("became_reachable", change.addresses(change.becameReachable()));
+        report.put("ended_by_deallocation", change.addresses(change.endedByDeallocation()));
+        report.put("ended_by_scope_exit", change.addresses(change.endedByScopeExit()));
+        report.put("created_on_path", change.addresses(change.createdOnPath()));
+        report.put("heap_objects_outside_roots", change.addresses(change.heapObjectsOutsideRoots()));
+        report.put("non_heap_objects_outside_roots", change.addresses(change.nonHeapObjectsOutsideRoots()));
+        report.put("undetermined", change.addresses(change.undetermined()));
+        report.put("undetermined_links", undeterminedLinks(change.atTarget()));
+        report.put("missing", change.atTarget() instanceof ReachabilityAnalyzer.Snapshot.Inconclusive inconclusive
+                ? inconclusive.missing() : List.of());
+        return report;
+    }
+
+    private static List<String> undeterminedLinks(ReachabilityAnalyzer.Snapshot snapshot) {
+        if (snapshot == null) return List.of();
+        return snapshot.undetermined().stream()
+                .map(link -> link.address() + "." + link.field() + "/" + link.reason())
+                .toList();
     }
 
     private static Map<String, Object> preparationReport(
