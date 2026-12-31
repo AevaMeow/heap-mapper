@@ -57,7 +57,13 @@ public record ExtractedCpgPath(
         this(target, targetNode, elements, dataDependencies, controlDependencies, Map.of());
     }
 
-    public record Declaration(SourceLocation location, boolean initialized, Storage storage) {
+    /**
+     * {@code addressTaken} is false only when the declaration facts (Clang AST) show that no address-of operator
+     * is applied to the variable in the translation unit; a declaration built without this knowledge keeps the
+     * conservative value {@code true}.
+     */
+    public record Declaration(
+            SourceLocation location, boolean initialized, Storage storage, boolean addressTaken) {
 
         public enum Storage {
             AUTOMATIC,
@@ -72,6 +78,20 @@ public record ExtractedCpgPath(
 
         public Declaration(SourceLocation location, boolean initialized) {
             this(location, initialized, Storage.UNKNOWN);
+        }
+
+        public Declaration(SourceLocation location, boolean initialized, Storage storage) {
+            this(location, initialized, storage, true);
+        }
+
+    /**
+         * The declaration alone shows that the variable holds no value when control leaves its declaration:
+         * automatic storage (fresh for every call), no initializer, and no address-of operator for it in the
+         * translation unit, so that nothing but a direct assignment in its own scope can store into it.
+         * Whether such an assignment precedes a use is a separate question answered from the extracted path.
+         */
+        public boolean startsUninitialized() {
+            return storage == Storage.AUTOMATIC && !initialized && !addressTaken;
         }
 
         public static boolean located(CpgNode.Symbol defined, SourceLocation definition) {

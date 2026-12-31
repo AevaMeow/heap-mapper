@@ -399,8 +399,8 @@ class CpgToPathTranslatorSpec extends Specification {
 
         where:
         condition                               | located | declarations              | fragment
-        "that is not in the slice"              | true    | [:]                       | "declaration of pointer ${SECOND.id()} is not in the slice"
-        "whose assignment has no position"      | false   | [(SECOND.id()): declared(9)] | "does not locate the assignment to pointer ${SECOND.id()}"
+        "that is not in the slice"              | true    | [:]                       | "declaration of pointer 'second' is not in the slice"
+        "whose assignment has no position"      | false   | [(SECOND.id()): declared(9)] | "does not locate the assignment to pointer 'second'"
     }
 
     def "a local pointer #condition on the path is reported as #reason"() {
@@ -426,6 +426,84 @@ class CpgToPathTranslatorSpec extends Specification {
         condition                                    | declarations             | reason                       | fragment
         "declared in the slice but never assigned"   | [(SECOND.id()): declared(9)] | "UNDETERMINED_DECLARATION_STATE" | "is read without any assignment on the path"
         "not a declared local and never assigned"    | [:]                      | "UNRESOLVED_ALIAS"            | "path references additional undefined pointer symbol"
+    }
+
+    def "an automatic local pointer without initializer and without address-of operator is declared uninitialized before #use"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def read = predicate("read", 10,
+            binary(CpgExpression.BinaryOperator.EQUALS,
+                ref(SECOND), new CpgExpression.NullLiteral()), TRUE, [SECOND])
+        def assignment = pointerAssignment("assign", 11, SECOND, ref(HEAD), [HEAD], [])
+        def afterAssignment = target("target", 12, field(SECOND, "value"), [SECOND],
+            [assignment.nodeId()], [guard.nodeId(), read.nodeId()])
+        def onlyUse = target("target", 11, field(SECOND, "value"), [SECOND], [], [guard.nodeId()])
+        def declarations = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, false)]
+
+        when:
+        def translated = translate(usesBeforeAssignment ? [guard, read, assignment, afterAssignment] : [guard, onlyUse],
+                declarations)
+        def mapping = new AddressMapper("head", "inspect", structure())
+                .processPath(translated.document().operations())
+
+        then:
+        translated.document().operations() == operations
+        translated.provenance()*.phase() == phases
+        translated.provenance()[1].cpgNodeIds() == [SECOND.declarationId(), "node:" + useNode]
+        translated.provenance()[1].explanation() == expected
+        mapping.status() == ResultStatus.VIOLATION
+        mapping.violationKind() == heapmapper.model.ViolationKind.UNINITIALIZED_POINTER_USE
+        mapping.terminalOperationIndex() == 2
+        mapping.variables()["second"] == UNINITIALIZED
+        mapping.inputStructure().keySet() == [1] as Set
+
+        where:
+        use                                     | usesBeforeAssignment | useNode  | expected | operations                                                                                                                                                        | phases
+        "its only use, the target"              | false                 | "target" | "declaration of local pointer 'second' before node:target, uninitialized at its declaration: automatic storage, no initializer, no address-of operator for it in the translation unit" | [new PathOperation.Constraint("head != NULL"), new PathOperation.Declare("second", UNINITIALIZED), new PathOperation.Deref("second.value")]                                                      | [OperationPhase.INITIAL_STATE_CONSTRAINT, OperationPhase.RUNTIME_PATH_OPERATION, OperationPhase.TARGET_OPERATION]
+        "a comparison that precedes its assignment" | true               | "read"   | "declaration of local pointer 'second' before node:read, uninitialized at its declaration: automatic storage, no initializer, no address-of operator for it in the translation unit" | [new PathOperation.Constraint("head != NULL"), new PathOperation.Declare("second", UNINITIALIZED), new PathOperation.Constraint("second == NULL"), new PathOperation.Assign("second", "head"), new PathOperation.Deref("second.value")] | [OperationPhase.INITIAL_STATE_CONSTRAINT, OperationPhase.RUNTIME_PATH_OPERATION, OperationPhase.RUNTIME_PATH_OPERATION, OperationPhase.RUNTIME_PATH_OPERATION, OperationPhase.TARGET_OPERATION]
+    }
+
+    def "a local pointer read without an assignment stays undetermined when #condition"() {
+        given:
+        def guard = predicate("guard", 9,
+            binary(CpgExpression.BinaryOperator.NOT_EQUALS,
+                ref(HEAD), new CpgExpression.NullLiteral()), TRUE, [HEAD])
+        def target = target("target", 11, field(SECOND, "value"), [SECOND], [], [guard.nodeId()])
+        def declarations = [(SECOND.id()): new ExtractedCpgPath.Declaration(
+                declared(9).location(), initialized, ExtractedCpgPath.Declaration.Storage.valueOf(storage), addressTaken)]
+
+        when:
+        translate([guard, target], declarations)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == Reason.UNDETERMINED_DECLARATION_STATE
+        error.getMessage().contains(fragment)
+        error.getMessage().contains("pointer 'second'")
+
+        where:
+        condition                                 | storage     | initialized | addressTaken | fragment
+        "its address is taken in the function"     | "AUTOMATIC" | false       | true          | "is read without any assignment on the path and its address is taken"
+        "it has an initializer the slice does not" | "AUTOMATIC" | true        | false         | "the slice does not show whether it is initialized"
+        "the storage class is unknown"             | "UNKNOWN"   | false       | false         | "the slice does not show whether it is initialized"
+        "the address fact is unknown"              | "UNKNOWN"   | false       | true          | "the slice does not show whether it is initialized"
+        "it is static"                             | "STATIC"    | false       | false         | "is a static local and is read without any assignment on the path"
+    }
+
+    def "only an automatic declaration without initializer and without address-of operator proves an uninitialized start"() {
+        expect:
+        new ExtractedCpgPath.Declaration(declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, false).startsUninitialized()
+        !new ExtractedCpgPath.Declaration(declared(9).location(), true, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, false).startsUninitialized()
+        !new ExtractedCpgPath.Declaration(declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, true).startsUninitialized()
+        !new ExtractedCpgPath.Declaration(declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.STATIC, false).startsUninitialized()
+        !new ExtractedCpgPath.Declaration(declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.UNKNOWN, false).startsUninitialized()
+
+        and: "the shorter constructors keep the conservative value of the address fact"
+        new ExtractedCpgPath.Declaration(declared(9).location(), false).addressTaken()
+        new ExtractedCpgPath.Declaration(declared(9).location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC).addressTaken()
     }
 
     def "a NULL initializer read at once is #outcome for #storage storage"() {

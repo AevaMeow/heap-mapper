@@ -63,6 +63,126 @@ class ClangDeclarationsSpec extends Specification {
     }
 
     @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "the address-of operator marks #description as having its address taken, while #untouched does not"() {
+        given:
+        def source = Files.writeString(temp.resolve("addresses.c"), """#include <stddef.h>
+typedef struct Cell { int value; struct Cell *next; } Cell;
+static void set(Cell **slot, Cell *value) { *slot = value; }
+void inspect(Cell *head) {
+    Cell *passed;
+    set(&passed, head);
+    Cell *bracketed;
+    set(&(bracketed), head);
+    Cell *indexed = head;
+    Cell *sized;
+    Cell *plain;
+    plain = head;
+    (void)indexed[0];
+    (void)sizeof(sized);
+}
+""")
+        def facts = reader().read(source)
+
+        expect:
+        facts.status() == Status.AVAILABLE
+        facts.declarations().findAll { it.function() == "inspect" && it.kind() == Kind.LOCAL }
+                .collectEntries { [(it.name()): it.addressTaken()] } == [
+                passed: true, bracketed: true, indexed: false, sized: false, plain: false]
+
+        where:
+        description                        | untouched
+        "a pointer passed with & to a call" | "a pointer used as an array or in sizeof"
+    }
+
+    @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "an address is taken by #description, and an ordinary use of the value is not an address"() {
+        given:
+        def source = Files.writeString(temp.resolve("address_forms.c"), """#include <stddef.h>
+typedef struct Cell { int value; struct Cell *next; } Cell;
+void inspect(Cell *head, int flag) {
+    Cell *plain;
+    Cell *paren;
+    Cell *casted;
+    Cell *builtin;
+    Cell *indexed;
+    Cell *copied;
+    Cell *sized;
+    Cell *used;
+    Cell **a = &plain;
+    Cell **b = &(paren);
+    Cell **c = (Cell **)(void *)&casted;
+    Cell **d = __builtin_addressof(builtin);
+    Cell **e = &indexed[0];
+    Cell **slots[2] = {a, b, c, d, e};
+    copied = plain ? head : head;
+    (void)sizeof(sized);
+    used = head;
+    (void)slots[flag];
+    (void)copied;
+    (void)used;
+    (void)indexed[0];
+}
+""")
+        def facts = reader().read(source)
+
+        expect:
+        facts.status() == Status.AVAILABLE
+        facts.declarations().findAll { it.function() == "inspect" && it.kind() == Kind.LOCAL && it.name() in taken }
+                .every { it.addressTaken() }
+        facts.declarations().findAll { it.function() == "inspect" && it.kind() == Kind.LOCAL && !(it.name() in taken) }
+                .every { !it.addressTaken() }
+
+        where:
+        description                                             | taken
+        "&variable, &(variable), a cast of &variable, __builtin_addressof and &array[0]" | ["plain", "paren", "casted", "builtin", "indexed"]
+    }
+
+    def "an address-of operand without a declaration id makes every variable of that name count as addressed"() {
+        given:
+        def reference = [kind: "DeclRefExpr", name: "current", inner: []]
+        def addressOf = [kind: "UnaryOperator", opcode: "&", isPostfix: false, inner: [reference]]
+        def root = unit([inspect([variable([id: "decl:1"]), variable([id: "decl:2", name: "other"])],
+                [kind: "UnaryOperator", opcode: "&", inner: [[kind: "ParenExpr", inner: [addressOf]]]])])
+
+        when:
+        def facts = ClangDeclarations.addressFacts(root)
+        def locals = ClangDeclarations.locals(root, CONTROL, Files.readAllBytes(CONTROL))
+
+        then:
+        !facts.ids()
+        facts.names() == ["current"] as Set
+        locals*.addressTaken() == [true, false]
+    }
+
+    def "a declaration the AST does not identify by id is addressed, and __builtin_addressof through a cast is read"() {
+        given:
+        def reference = [kind: "DeclRefExpr", name: "current", referencedDecl: [id: "decl:1", kind: "VarDecl"], inner: []]
+        def call = [kind: "CallExpr", inner: [
+                [kind: "ImplicitCastExpr", inner: [[kind: "DeclRefExpr", name: "__builtin_addressof",
+                                                  referencedDecl: [id: "fn:1", kind: "FunctionDecl"], inner: []]]],
+                [kind: "ImplicitCastExpr", inner: [reference]]]]
+        def root = unit([inspect([variable([id: "decl:1"]), variable([:])], [kind: "ExprStmt", inner: [call]])])
+
+        expect:
+        ClangDeclarations.addressFacts(root).ids() == ["decl:1"] as Set
+        ClangDeclarations.locals(root, CONTROL, Files.readAllBytes(CONTROL))*.addressTaken() == [true, true]
+        ClangDeclarations.AddressFacts.UNKNOWN.taken(JSON.valueToTree([kind: "VarDecl", id: "decl:1"]))
+    }
+
+    @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
+    def "the control file declares that no automatic pointer without initializer has its address taken"() {
+        given:
+        def facts = reader().read(CONTROL)
+
+        expect:
+        def uninitialized = facts.declarations().findAll {
+            it.kind() == Kind.LOCAL && it.storage() == Storage.AUTOMATIC && !it.initialized()
+        }
+        uninitialized*.name() == ["automatic", "in_register", "third", "automatic"]
+        uninitialized*.addressTaken() == [false, false, false, false]
+    }
+
+    @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
     def "lines that the AST omits are restored and a multi-line declaration keeps both of its lines"() {
         given:
         def facts = reader().read(CONTROL)
@@ -254,6 +374,11 @@ class ClangDeclarationsSpec extends Specification {
     private static Map variable(Map properties = [:], int line = 3) {
         [kind: "VarDecl", name: "current", type: [qualType: "Cell *"],
          loc: [offset: 60, file: CONTROL.toString(), line: line, col: 9], inner: []] + properties
+    }
+
+    private static Map inspect(List variables, Map... statements) {
+        [kind: "FunctionDecl", name: "inspect",
+         inner: [[kind: "CompoundStmt", inner: [[kind: "DeclStmt", inner: variables]] + statements.toList()]]]
     }
 
     private static Map function(List parameters, Map... variables) {

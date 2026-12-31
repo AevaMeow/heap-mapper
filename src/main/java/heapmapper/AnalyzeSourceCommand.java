@@ -372,6 +372,10 @@ final class AnalyzeSourceCommand {
         report.put("reason_code", result.reasonCode());
         report.put("diagnostic", compact(result.diagnostic()));
         report.put("structure_size", structureSize(result.generatedStructureSize()));
+        var metadata = result.artifacts() == null || result.artifacts().generatedTestData() == null
+                ? null : result.artifacts().generatedTestData().metadata();
+        report.put("model_status", metadata == null ? null : metadata.replayStatus().name());
+        report.put("model_violation_kind", metadata == null ? null : enumName(metadata.replayViolationKind()));
         report.put("processing_nanos", result.processingTime().toNanos());
         return report;
     }

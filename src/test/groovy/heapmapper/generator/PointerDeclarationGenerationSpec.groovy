@@ -7,7 +7,9 @@ import heapmapper.extractor.OperationProvenance
 import heapmapper.model.PathDocument
 import heapmapper.model.PathOperation
 import heapmapper.model.PointerValue
+import heapmapper.model.ResultStatus
 import heapmapper.model.StructureModel
+import heapmapper.model.ViolationKind
 import spock.lang.Specification
 
 import static heapmapper.generator.TestDataGenerationResult.FailureReason
@@ -83,7 +85,7 @@ class PointerDeclarationGenerationSpec extends Specification {
         noExceptionThrown()
     }
 
-    def "a use of an uninitialized pointer at the target is reported as unsupported for generation"() {
+    def "a use of an uninitialized pointer at the target is a violation witness of the model, not an unsupported state"() {
         given:
         def path = path([
                 con("p != NULL"),
@@ -94,9 +96,24 @@ class PointerDeclarationGenerationSpec extends Specification {
         def result = new GeneratedTestDataGenerator().generate(path)
 
         then:
-        result.status() == Status.UNSUPPORTED_SEMANTICS
-        ((TestDataGenerationResult.Failure) result).reason() == FailureReason.UNSUPPORTED_POINTER_STATE
-        ((TestDataGenerationResult.Failure) result).diagnostic().contains("uninitialized pointer")
+        result instanceof TestDataGenerationResult.Success
+        def success = (TestDataGenerationResult.Success) result
+        success.mapping().status() == ResultStatus.VIOLATION
+        success.mapping().violationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+        success.mapping().terminalOperationIndex() == 2
+        success.mapping().variables()["q"] == new PointerValue.UninitializedPtr()
+        success.testData().metadata().replayStatus() == ResultStatus.VIOLATION
+        success.testData().metadata().replayViolationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+        success.testData().metadata().terminalOperationIndex() == 2
+        success.testData().objects()*.id() == ["object_1"]
+        success.testData().root() instanceof GeneratedTestData.ObjectReference
+
+        and: "the uninitialized pointer itself never becomes an input object"
+        success.mapping().inputStructure().keySet() == [1] as Set
+        success.testData().metadata().witnessPseudoAddresses() == [object_1: 1]
+
+        and: "the independent validation reproduces the same violation at the same operation"
+        new GeneratedTestDataValidator().validate(success.testData(), path, success.mapping())
     }
 
     def "a path without the entry pointer is a missing witness even if it also uses an uninitialized pointer"() {

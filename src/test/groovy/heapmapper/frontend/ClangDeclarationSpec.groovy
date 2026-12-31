@@ -17,6 +17,8 @@ import heapmapper.generator.GeneratedTestDataGenerator
 import heapmapper.generator.TestDataGenerationResult
 import heapmapper.model.PathOperation
 import heapmapper.model.PointerValue
+import heapmapper.model.ResultStatus
+import heapmapper.model.ViolationKind
 import heapmapper.pipeline.SourceTargetBatchOrchestrator
 import heapmapper.pipeline.SourceTargetBatchResult
 import spock.lang.Requires
@@ -30,6 +32,9 @@ import java.time.Duration
 
 import static heapmapper.cpg.DeclarationFacts.Status.AVAILABLE
 import static heapmapper.cpg.DeclarationFacts.Status.UNAVAILABLE
+import static heapmapper.extractor.OperationPhase.INITIAL_STATE_CONSTRAINT
+import static heapmapper.extractor.OperationPhase.RUNTIME_PATH_OPERATION
+import static heapmapper.extractor.OperationPhase.TARGET_OPERATION
 import static heapmapper.extractor.ExtractedCpgPath.Declaration.Storage.AUTOMATIC
 import static heapmapper.extractor.ExtractedCpgPath.Declaration.Storage.STATIC
 
@@ -173,7 +178,7 @@ class ClangDeclarationSpec extends Specification {
         "inspect_utf8_shadow_line"   | 70   | 110    | [AUTOMATIC, STATIC]
     }
 
-    def "a #kind read without an assignment on the path keeps the Clang facts and stays undetermined"() {
+    def "a pointer read without an assignment on the path keeps the Clang facts and stays undetermined when #kind"() {
         given:
         def run = prepare(file, function, line, 11)
 
@@ -181,18 +186,57 @@ class ClangDeclarationSpec extends Specification {
         run.facts.status() == AVAILABLE
         def local = run.slice.nodes().find { it.kind() == CpgNode.Kind.LOCAL }
         run.path.declarations()[local.definitions().first().id()] ==
-                new ExtractedCpgPath.Declaration(local.location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC)
+                new ExtractedCpgPath.Declaration(local.location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, true)
         run.path.elements()*.kind() == kinds
         !run.path.elements().any { it.definitions()*.name().contains("current") }
         run.translated == null
         run.failure.reason() == UnsupportedCpgTranslationException.Reason.UNDETERMINED_DECLARATION_STATE
-        run.failure.getMessage().contains("is read without any assignment on the path")
-        run.failure.getMessage().contains("the slice does not show whether it is initialized")
+        run.failure.getMessage().contains(fragment)
 
         where:
-        kind                                     | file                                      | function                 | line | kinds
-        "pointer without initializer"            | FIXTURES + "decl_used_uninitialized.c"     | "inspect_used_uninitialized" | 14 | [CpgPathElement.Kind.CONTROL_PREDICATE, CpgPathElement.Kind.TARGET]
-        "pointer written through a callee"       | FIXTURES + "decl_pointer_write.c"         | "inspect_pointer_write"     | 18 | [CpgPathElement.Kind.CONTROL_PREDICATE, CpgPathElement.Kind.CALL, CpgPathElement.Kind.TARGET]
+        kind                               | file                                | function                 | line | kinds                                                                                        | fragment
+        "its address is passed to a callee" | FIXTURES + "decl_pointer_write.c"   | "inspect_pointer_write"  | 18   | [CpgPathElement.Kind.CONTROL_PREDICATE, CpgPathElement.Kind.CALL, CpgPathElement.Kind.TARGET] | "pointer 'current' is read without any assignment on the path and its address is taken in the function"
+    }
+
+    def "a pointer without initializer whose address is never taken is declared uninitialized at its use and the mapper reports the violation at the target"() {
+        given:
+        def run = prepare(FIXTURES + "decl_used_uninitialized.c", "inspect_used_uninitialized", 14, 11)
+
+        expect:
+        run.facts.status() == AVAILABLE
+        def local = run.slice.nodes().find { it.kind() == CpgNode.Kind.LOCAL }
+        run.path.declarations()[local.definitions().first().id()] ==
+                new ExtractedCpgPath.Declaration(local.location(), false, ExtractedCpgPath.Declaration.Storage.AUTOMATIC, false)
+        run.path.elements()*.kind() == [CpgPathElement.Kind.CONTROL_PREDICATE, CpgPathElement.Kind.TARGET]
+        run.failure == null
+        run.translated.document().operations() == [
+            new PathOperation.Constraint("head != NULL"),
+            new PathOperation.Declare("current", new PointerValue.UninitializedPtr()),
+            new PathOperation.Deref("current.value")
+        ]
+        run.translated.provenance()*.phase() == [INITIAL_STATE_CONSTRAINT, RUNTIME_PATH_OPERATION, TARGET_OPERATION]
+        run.translated.provenance()[1].explanation().endsWith(", uninitialized at its declaration: automatic storage,"
+                + " no initializer, no address-of operator for it in the translation unit")
+
+        and: "the model names the violation, the witness contains only the input object, and the validation reproduces it"
+        run.generation instanceof TestDataGenerationResult.Success
+        def success = (TestDataGenerationResult.Success) run.generation
+        success.mapping().status() == ResultStatus.VIOLATION
+        success.mapping().violationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+        success.mapping().terminalOperationIndex() == 2
+        success.mapping().variables() == [head: new PointerValue.KnownPtr(1), current: new PointerValue.UninitializedPtr()]
+        success.mapping().inputStructure().keySet() == [1] as Set
+        success.testData().objects()*.id() == ["object_1"]
+        success.testData().metadata().replayStatus() == ResultStatus.VIOLATION
+        success.testData().metadata().replayViolationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+
+        when: "without Clang the same target stays undetermined, because the storage class and the address fact are missing"
+        withoutFacts(run)
+
+        then:
+        def error = thrown(UnsupportedCpgTranslationException)
+        error.reason() == UnsupportedCpgTranslationException.Reason.UNDETERMINED_DECLARATION_STATE
+        error.message.contains("the slice does not show whether it is initialized")
     }
 
     def "a write through a pointer in a callee is a use of the variable on the path, not an assignment"() {
@@ -204,6 +248,49 @@ class ClangDeclarationSpec extends Specification {
         call.uses()*.name() == ["current", "head"]
         call.definitions().isEmpty()
         call.call().name() == "set"
+    }
+
+    def "a pointer written through an address taken in #where is read without an assignment on the path and stays undetermined"() {
+        given:
+        def run = prepare(FIXTURES + file, function, line, 11)
+
+        expect:
+        run.facts.status() == AVAILABLE
+        def local = run.slice.nodes().find {
+            it.kind() == CpgNode.Kind.LOCAL && it.definitions()*.name().contains("current")
+        }
+        run.path.declarations()[local.definitions().first().id()] ==
+                new ExtractedCpgPath.Declaration(local.location(), false,
+                        ExtractedCpgPath.Declaration.Storage.AUTOMATIC, true)
+        run.translated == null
+        run.failure.reason() == UnsupportedCpgTranslationException.Reason.UNDETERMINED_DECLARATION_STATE
+        run.failure.getMessage().contains("pointer 'current' is read without any assignment on the path")
+        run.failure.getMessage().contains("its address is taken")
+
+        where:
+        where                                           | file                        | function                      | line
+        "a declaration initializer"                     | "decl_pointer_write_init.c" | "inspect_pointer_write_init" | 19
+        "__builtin_addressof, which has no & operator"  | "decl_builtin_address.c"    | "inspect_builtin_address"    | 18
+    }
+
+    def "an assignment whose source the exporter cannot structure refuses the target instead of leaving the pointer uninitialized"() {
+        given:
+        def source = Path.of(FIXTURES + "decl_assigned_by_call.c").toAbsolutePath()
+        def session = frontend.openSession(source)
+
+        when:
+        def entries
+        try (def open = session) {
+            def target = new TargetPoint("inspect_assigned_by_call", new SourceLocation(source.toString(), 19, 11))
+            entries = new SourceTargetBatchOrchestrator(open::declarationFacts)
+                    .process(open.analyzeAll([target])).entries()
+        }
+
+        then:
+        entries*.status() == [SourceTargetBatchResult.Status.UNSUPPORTED]
+        entries*.reasonCode() == ["UNSUPPORTED_RELEVANT_CONSTRUCT"]
+        entries*.lastSuccessfulStage() == [SourceTargetBatchResult.Stage.STRUCTURE_EXTRACTION]
+        !entries.first().diagnostic().contains("uninitialized")
     }
 
     def "a local name shadowed on the path is still rejected before any declaration is translated"() {

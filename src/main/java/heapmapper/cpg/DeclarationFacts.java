@@ -65,6 +65,11 @@ public record DeclarationFacts(
         UNKNOWN
     }
 
+    /**
+     * {@code addressTaken} is false only when the Clang AST of the translation unit shows no address-of operator
+     * ({@code &} or {@code __builtin_addressof}) whose operand mentions the variable; a declaration built without
+     * this knowledge, or one the AST does not identify by id, keeps the conservative value {@code true}.
+     */
     public record Declaration(
             String function,
             Kind kind,
@@ -72,10 +77,26 @@ public record DeclarationFacts(
             String type,
             Storage storage,
             boolean initialized,
+            boolean addressTaken,
             Integer line,
             Integer column,
             Integer startLine,
             Integer startColumn) {
+
+        public Declaration(
+                String function,
+                Kind kind,
+                String name,
+                String type,
+                Storage storage,
+                boolean initialized,
+                Integer line,
+                Integer column,
+                Integer startLine,
+                Integer startColumn) {
+            this(function, kind, name, type, storage, initialized, true,
+                    line, column, startLine, startColumn);
+        }
 
         public Declaration {
             Objects.requireNonNull(function, "declaration function");

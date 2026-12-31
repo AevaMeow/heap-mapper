@@ -126,4 +126,16 @@ class DeclarationFactsSpec extends Specification {
         new Declaration(function, Kind.LOCAL, name, "Cell *", Storage.AUTOMATIC, true,
                 line, column, startLine, 5)
     }
+
+    def "a declaration keeps whether its address is taken and a declaration without this knowledge stays conservative"() {
+        expect:
+        def explicit = new Declaration("inspect", Kind.LOCAL, "current", "Cell *", Storage.AUTOMATIC,
+                false, false, 10, 3, 10, 1)
+        explicit.addressTaken() == false
+        def unknown = new Declaration("inspect", Kind.LOCAL, "current", "Cell *", Storage.AUTOMATIC,
+                false, 10, 3, 10, 1)
+        unknown.addressTaken()
+        new Declaration("inspect", Kind.LOCAL, "current", "Cell *", Storage.AUTOMATIC,
+                false, true, 10, 3, 10, 1).addressTaken()
+    }
 }

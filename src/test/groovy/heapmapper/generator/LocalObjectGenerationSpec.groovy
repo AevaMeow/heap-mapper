@@ -5,6 +5,7 @@ import heapmapper.extractor.ExtractedPath
 import heapmapper.extractor.OperationPhase
 import heapmapper.extractor.OperationProvenance
 import heapmapper.generator.GeneratedTestDataException.Reason
+import heapmapper.mapper.AddressMapper
 import heapmapper.model.LifetimeEndReason
 import heapmapper.model.LifetimeState
 import heapmapper.model.MappingResult
@@ -207,6 +208,34 @@ class LocalObjectGenerationSpec extends Specification {
         success.testData().metadata().replayStatus() == ResultStatus.VIOLATION
         success.testData().metadata().replayViolationKind() == ViolationKind.USE_AFTER_SCOPE_EXIT
         success.testData().objects()*.id() == ["object_1"]
+    }
+
+    def "a read of an uninitialized pointer field of a local object is a violation of the mapper wherever it happens, and is not a supported target operation"() {
+        given:
+        def path = path([con("p != NULL"), addrOf("local"), use],
+                [INITIAL, RUNTIME, TARGET])
+
+        when:
+        def mapping = new AddressMapper("p", "inspect", NODE).processPath(path.document().operations())
+        def result = new GeneratedTestDataGenerator().generate(path)
+
+        then:
+        mapping.status() == ResultStatus.VIOLATION
+        mapping.violationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
+        mapping.terminalOperationIndex() == 2
+        mapping.object(2).pointerFields() == [next: new PointerValue.UninitializedPtr()]
+        mapping.object(2).origin() == MemoryOrigin.AUTOMATIC
+        mapping.inputStructure().keySet() == [1] as Set
+
+        and: "the supported target operations are dereferences and deallocations only"
+        def failure = (TestDataGenerationResult.Failure) result
+        failure.status() == Status.UNSUPPORTED_SEMANTICS
+        failure.reason() == FailureReason.UNSUPPORTED_OPERATION_PHASE
+        failure.diagnostic().contains("target operation must be a dereference or a deallocation")
+
+        where:
+        use                    | _
+        assign("x", "local.next") | null
     }
 
     def "a read of an uninitialized pointer field of a local object before the target is not generated"() {

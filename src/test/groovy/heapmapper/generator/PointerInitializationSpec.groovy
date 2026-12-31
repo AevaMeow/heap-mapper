@@ -188,43 +188,57 @@ class PointerInitializationSpec extends Specification {
         outcome == "generated" ? result instanceof TestDataGenerationResult.Success
                 : ((TestDataGenerationResult.Failure) result).reason() == FailureReason.valueOf(outcome)
 
-        and: "the mapper never creates an input object for a NULL or an uninitialized pointer"
+        and: "the mapper never creates an input object for a NULL or an uninitialized pointer, and an unknown pointer is not an uninitialized one"
         def mapping = new AddressMapper("p", "inspect", NODE).processPath(path.document().operations())
         mapping.inputStructure().keySet() == inputs as Set
+        mapping.status() == modelStatus
+        mapping.violationKind() == modelKind
 
         where:
-        state           | outcome                     | status                      | inputs
-        "null"          | "generated"                 | Status.SUCCESS              | [1]
-        "unknown"       | "MISSING_POINTER_RELATION"  | Status.INCOMPLETE_INITIAL_STATE | [1, 2]
-        "uninitialized" | "UNSUPPORTED_POINTER_STATE" | Status.UNSUPPORTED_SEMANTICS | [1]
+        state           | outcome                     | status                      | inputs  | modelStatus              | modelKind
+        "null"          | "generated"                 | Status.SUCCESS              | [1]     | ResultStatus.VIOLATION  | ViolationKind.NULL_DEREFERENCE
+        "unknown"       | "MISSING_POINTER_RELATION"  | Status.INCOMPLETE_INITIAL_STATE | [1, 2] | ResultStatus.SAFE   | null
+        "uninitialized" | "generated"                 | Status.SUCCESS              | [1]     | ResultStatus.VIOLATION  | ViolationKind.UNINITIALIZED_POINTER_USE
     }
 
-    def "the generator and a direct validation agree on #label"() {
+    def "the generator and a direct validation agree on a use of an uninitialized local pointer: a violation witness at the target"() {
         given:
-        def path = path([con("p != NULL"), declare("q", state), deref("q.key")],
+        def uninitialized = path([con("p != NULL"), declare("q", "uninitialized"), deref("q.key")],
                 [INITIAL, RUNTIME, TARGET])
-        def mapping = new AddressMapper("p", "inspect", NODE).processPath(path.document().operations())
+        def mapping = new AddressMapper("p", "inspect", NODE).processPath(uninitialized.document().operations())
 
         when:
-        def result = new GeneratedTestDataGenerator().generate(path)
-        def data = new GeneratedTestDataBuilder().build(path, mapping)
-        def validator = new GeneratedTestDataValidator()
+        def result = new GeneratedTestDataGenerator().generate(uninitialized)
+        def data = new GeneratedTestDataBuilder().build(uninitialized, mapping)
 
         then:
-        result.status() == Status.UNSUPPORTED_SEMANTICS
-        ((TestDataGenerationResult.Failure) result).reason() == FailureReason.UNSUPPORTED_POINTER_STATE
+        result instanceof TestDataGenerationResult.Success
+        ((TestDataGenerationResult.Success) result).testData() == data
+        data.metadata().replayStatus() == ResultStatus.VIOLATION
+        data.metadata().replayViolationKind() == ViolationKind.UNINITIALIZED_POINTER_USE
 
         when:
-        validator.validate(data, path, mapping)
+        new GeneratedTestDataValidator().validate(data, uninitialized, mapping)
+
+        then:
+        noExceptionThrown()
+
+        and: "a replay violation of another kind than the one the mapper recorded is rejected"
+        def nullPath = path([con("p != NULL"), declare("q", "null"), deref("q.key")], [INITIAL, RUNTIME, TARGET])
+        def nullMapping = new AddressMapper("p", "inspect", NODE).processPath(nullPath.document().operations())
+        def mismatch = new MappingResult(nullMapping.objects(), nullMapping.inputStructure(),
+                nullMapping.variables(), nullMapping.constraints(), "inspect", "p", NODE,
+                ResultStatus.VIOLATION, ViolationKind.UNINITIALIZED_POINTER_USE, "", 2)
+        def mislabelled = new GeneratedTestDataBuilder().build(nullPath, mismatch)
+        def validator = new GeneratedTestDataValidator()
+
+        when:
+        validator.validate(mislabelled, nullPath, mismatch)
 
         then:
         def error = thrown(GeneratedTestDataException)
-        error.reason() == Reason.UNSUPPORTED_POINTER_STATE
-        error.message.contains("uninitialized pointer")
-
-        where:
-        label                                      | state
-        "a use of an uninitialized local pointer"  | "uninitialized"
+        error.reason() == Reason.BACKEND_RESULT_MISMATCH
+        error.message.contains("concrete replay violation differs from backend result")
     }
 
     def "an uninitialized entry pointer is an unsupported pointer state in the builder"() {

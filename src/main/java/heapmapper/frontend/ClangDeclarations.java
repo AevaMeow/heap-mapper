@@ -17,6 +17,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static heapmapper.cpg.DeclarationFacts.Kind.LOCAL;
 import static heapmapper.cpg.DeclarationFacts.Kind.PARAMETER;
@@ -104,7 +105,7 @@ public final class ClangDeclarations implements DeclarationReader {
             }
             byte[] bytes = Files.readAllBytes(source);
             return new DeclarationFacts(AVAILABLE, "Clang AST: " + compiler, "", elapsed,
-                    locals(root, source, bytes), blocks(root, source, bytes));
+                    locals(root, source, bytes, addressFacts(root)), blocks(root, source, bytes));
         } finally {
             Files.deleteIfExists(ast);
             Files.deleteIfExists(log);
@@ -158,6 +159,11 @@ public final class ClangDeclarations implements DeclarationReader {
     }
 
     static List<DeclarationFacts.Declaration> locals(JsonNode root, Path source, byte[] bytes) {
+        return locals(root, source, bytes, addressFacts(root));
+    }
+
+    static List<DeclarationFacts.Declaration> locals(
+            JsonNode root, Path source, byte[] bytes, AddressFacts addressFacts) {
         Walk walk = new Walk();
         walk.visit(root);
         Text text = new Text(bytes);
@@ -169,13 +175,94 @@ public final class ClangDeclarations implements DeclarationReader {
             String function = text(node, "name");
             for (JsonNode child : children(node)) {
                 if ("ParmVarDecl".equals(text(child, "kind"))) {
-                    declarations.add(declaration(child, walk, source, text, function, PARAMETER));
+                    declarations.add(declaration(child, walk, source, text, function, PARAMETER, addressFacts));
                 } else if ("CompoundStmt".equals(text(child, "kind"))) {
-                    collect(child, walk, source, text, function, declarations);
+                    collect(child, walk, source, text, function, declarations, addressFacts);
                 }
             }
         }
         return List.copyOf(declarations);
+    }
+
+    /**
+     * What the AST shows about the address-of operator: the ids of the declarations it is applied to anywhere in the
+     * translation unit, the names of those operands that carry no declaration id, and whether every operand was
+     * read. A declaration whose address fact cannot be established counts as addressed.
+     */
+    record AddressFacts(Set<String> ids, Set<String> names, boolean complete) {
+
+        static final AddressFacts UNKNOWN = new AddressFacts(Set.of(), Set.of(), false);
+
+        boolean taken(JsonNode declaration) {
+            String id = declaration.path("id").asText("");
+            if (!complete || id.isEmpty() || ids.contains(id)) return true;
+            return !names.isEmpty() && names.contains(declaration.path("name").asText(""));
+        }
+    }
+
+    static AddressFacts addressFacts(JsonNode root) {
+        var ids = new java.util.HashSet<String>();
+        var names = new java.util.HashSet<String>();
+        collectAddressTaken(root, ids, names);
+        return new AddressFacts(Set.copyOf(ids), Set.copyOf(names), true);
+    }
+
+    private static void collectAddressTaken(JsonNode node, Set<String> ids, Set<String> names) {
+        if (node.isObject()) {
+            if (isAddressOf(node)) {
+                List<JsonNode> operands = operands(node);
+                operands.forEach(operand -> collectReferences(operand, ids, names));
+            }
+            node.fields().forEachRemaining(field -> collectAddressTaken(field.getValue(), ids, names));
+        } else if (node.isArray()) {
+            node.forEach(child -> collectAddressTaken(child, ids, names));
+        }
+    }
+
+    /** The unary {@code &} operator and Clang's {@code __builtin_addressof}, the two ways to obtain a variable address. */
+    private static boolean isAddressOf(JsonNode node) {
+        if ("UnaryOperator".equals(node.path("kind").asText())) {
+            return "&".equals(node.path("opcode").asText()) && !node.path("isPostfix").asBoolean(false);
+        }
+        if (!"CallExpr".equals(node.path("kind").asText())) return false;
+        List<JsonNode> children = children(node);
+        if (children.isEmpty()) return false;
+        JsonNode callee = children.getFirst();
+        while (true) {
+            List<JsonNode> inner = children(callee);
+            if (inner.isEmpty()) break;
+            callee = inner.getFirst();
+        }
+        return "DeclRefExpr".equals(callee.path("kind").asText())
+                && "__builtin_addressof".equals(referenceName(callee));
+    }
+
+    /** Clang's JSON AST names a referenced declaration in {@code referencedDecl.name}; a bare {@code name} is accepted too. */
+    private static String referenceName(JsonNode reference) {
+        String referenced = reference.path("referencedDecl").path("name").asText("");
+        return referenced.isEmpty() ? reference.path("name").asText("") : referenced;
+    }
+
+    private static List<JsonNode> operands(JsonNode addressOf) {
+        List<JsonNode> children = children(addressOf);
+        return "CallExpr".equals(addressOf.path("kind").asText())
+                ? children.subList(1, children.size()) : children;
+    }
+
+    private static void collectReferences(JsonNode node, Set<String> ids, Set<String> names) {
+        if (node.isObject()) {
+            if ("DeclRefExpr".equals(node.path("kind").asText())) {
+                String id = node.path("referencedDecl").path("id").asText("");
+                if (id.isEmpty()) {
+                    names.add(referenceName(node));
+                } else {
+                    ids.add(id);
+                }
+            }
+            node.fields().forEachRemaining(field -> collectReferences(field.getValue(), ids, names));
+        } else if (node.isArray()) {
+            node.forEach(child -> collectReferences(child, ids, names));
+        }
     }
 
     static List<DeclarationFacts.Block> blocks(JsonNode root, Path source, byte[] bytes) {
@@ -229,13 +316,14 @@ public final class ClangDeclarations implements DeclarationReader {
             Path source,
             Text text,
             String function,
-            List<DeclarationFacts.Declaration> declarations) {
+            List<DeclarationFacts.Declaration> declarations,
+            AddressFacts addressFacts) {
         if ("FunctionDecl".equals(text(node, "kind"))) return;
         if ("VarDecl".equals(text(node, "kind")) && !node.path("isImplicit").asBoolean(false)) {
-            declarations.add(declaration(node, walk, source, text, function, LOCAL));
+            declarations.add(declaration(node, walk, source, text, function, LOCAL, addressFacts));
         }
         for (JsonNode child : children(node)) {
-            collect(child, walk, source, text, function, declarations);
+            collect(child, walk, source, text, function, declarations, addressFacts);
         }
     }
 
@@ -245,7 +333,8 @@ public final class ClangDeclarations implements DeclarationReader {
             Path source,
             Text text,
             String function,
-            DeclarationFacts.Kind kind) {
+            DeclarationFacts.Kind kind,
+            AddressFacts addressFacts) {
         String name = text(node, "name");
         Position declared = walk.position(node.get("loc"), source);
         int nameIndex = text.confirmedIndex(declared, name);
@@ -263,6 +352,7 @@ public final class ClangDeclarations implements DeclarationReader {
                 node.path("type").path("qualType").asText(""),
                 kind == PARAMETER ? AUTOMATIC : storage(node),
                 node.hasNonNull("init"),
+                addressFacts.taken(node),
                 nameLine, nameColumn, startLine, startColumn);
     }
 

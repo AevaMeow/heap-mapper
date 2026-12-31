@@ -640,8 +640,8 @@ public final class GeneratedTestDataValidator {
 
         private Object variableValue(String name, String role, int index) {
             if (variables.isUninitialized(name)) {
-                throw unsupported(Reason.UNSUPPORTED_POINTER_STATE,
-                        role + " is an uninitialized pointer: " + name, path, index);
+                throw new ReplayViolation(ViolationKind.UNINITIALIZED_POINTER_USE, index,
+                        "use of uninitialized pointer " + name);
             }
             Object value = variables.value(name);
             if (value == null) {

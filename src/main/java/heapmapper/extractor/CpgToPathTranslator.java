@@ -168,27 +168,22 @@ public final class CpgToPathTranslator {
                 .toList();
         List<CpgNode.Symbol> unassignedLocals = undefinedPointers.stream()
                 .filter(symbol -> path.declarations().containsKey(symbol.id()))
+                .filter(symbol -> !startsUninitialized(symbol, path))
                 .toList();
         if (!unassignedLocals.isEmpty()) {
             CpgNode.Symbol symbol = unassignedLocals.getFirst();
-            boolean staticStorage = isStatic(symbol, path);
             throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE,
                     firstMentions.get(symbol.id()).element(),
-                    staticStorage
-                            ? "pointer " + symbol.id() + " is a static local and is read without"
-                                    + " any assignment on the path; its value may come from an"
-                                    + " earlier call, which is not modelled"
-                            : "pointer " + symbol.id() + " is read without any assignment on the path;"
-                                    + " the slice does not show whether it is initialized, so its value"
-                                    + " is undetermined");
+                    undeterminedMessage(symbol, path));
         }
         List<CpgNode.Symbol> otherUndefinedPointers = undefinedPointers.stream()
-                .filter(symbol -> !unassignedLocals.contains(symbol))
+                .filter(symbol -> !path.declarations().containsKey(symbol.id()))
                 .toList();
         if (!otherUndefinedPointers.isEmpty()) {
             throw unsupported(Reason.UNRESOLVED_ALIAS, path.targetNode(),
-                    "path references additional undefined pointer symbol "
-                            + otherUndefinedPointers.getFirst().id());
+                    "path references additional undefined pointer symbol '"
+                            + otherUndefinedPointers.getFirst().name() + "' ("
+                            + otherUndefinedPointers.getFirst().id() + ")");
         }
         Map<String, ExtractedCpgPath.Declaration> objects = localObjects(symbols, entryPointer, path);
         return new Context(
@@ -198,7 +193,7 @@ public final class CpgToPathTranslator {
                 Map.copyOf(elementsById),
                 entryPointer,
                 entryPointer.typeId(),
-                localDeclarations(firstMentions, definitions, entryPointer),
+                localDeclarations(firstMentions, definitions, entryPointer, path),
                 objects,
                 objectsBefore(firstMentions, objects),
                 mentions(elementsById),
@@ -303,18 +298,21 @@ public final class CpgToPathTranslator {
     private static Map<String, List<CpgNode.Symbol>> localDeclarations(
             Map<String, FirstMention> firstMentions,
             Map<String, List<CpgPathElement>> definitions,
-            CpgNode.Symbol entryPointer) {
+            CpgNode.Symbol entryPointer,
+            ExtractedCpgPath path) {
         var declarations = new LinkedHashMap<String, List<CpgNode.Symbol>>();
         for (FirstMention mention : firstMentions.values()) {
             CpgNode.Symbol symbol = mention.symbol();
-            if (symbol.id().equals(entryPointer.id())
-                    || symbol.pointerDepth() == 0
-                    || !definitions.containsKey(symbol.id())) {
+            if (symbol.id().equals(entryPointer.id()) || symbol.pointerDepth() == 0) {
                 continue;
             }
-            if (!mention.definition()) {
+            boolean uninitializedAtDeclaration = startsUninitialized(symbol, path);
+            if (!definitions.containsKey(symbol.id()) && !uninitializedAtDeclaration) {
+                continue;
+            }
+            if (!mention.definition() && !uninitializedAtDeclaration) {
                 throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, mention.element(),
-                        "pointer " + symbol.id() + " is used before its first definition,"
+                        "pointer '" + symbol.name() + "' is used before its first definition,"
                                 + " so its declaration state is undetermined");
             }
             declarations.computeIfAbsent(mention.element().nodeId(), ignored -> new ArrayList<>())
@@ -325,7 +323,16 @@ public final class CpgToPathTranslator {
         return Map.copyOf(copy);
     }
 
-    private record DeclaredState(PointerValue initial, boolean initializer) {}
+    private record DeclaredState(PointerValue initial, boolean initializer, String note) {
+
+        private DeclaredState(PointerValue initial, boolean initializer) {
+            this(initial, initializer, null);
+        }
+    }
+
+    private static final String UNINITIALIZED_BY_DECLARATION =
+            ", uninitialized at its declaration: automatic storage, no initializer, no address-of"
+                    + " operator for it in the translation unit";
 
     private static DeclaredState declarationState(
             CpgNode.Symbol symbol,
@@ -334,25 +341,29 @@ public final class CpgToPathTranslator {
         ExtractedCpgPath.Declaration declaration = context.path().declarations().get(symbol.id());
         if (declaration == null) {
             throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, element,
-                    "declaration of pointer " + symbol.id()
-                            + " is not in the slice, so its state is undetermined");
+                    "declaration of pointer '" + symbol.name()
+                            + "' is not in the slice, so its state is undetermined");
         }
         SourceLocation definition = element.provenance().location();
         CpgNode.Symbol defined = element.definitions().stream()
                 .filter(candidate -> candidate.id().equals(symbol.id()))
                 .findFirst()
                 .orElse(null);
+        if (defined == null && declaration.startsUninitialized()) {
+            return new DeclaredState(new PointerValue.UninitializedPtr(), false,
+                    UNINITIALIZED_BY_DECLARATION);
+        }
         if (!ExtractedCpgPath.Declaration.located(defined, definition)) {
             throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, element,
-                    "the slice does not locate the assignment to pointer " + symbol.id()
-                            + ", so it is undetermined whether the assignment initializes it");
+                    "the slice does not locate the assignment to pointer '" + symbol.name()
+                            + "', so it is undetermined whether the assignment initializes it");
         }
         boolean initializer = ExtractedCpgPath.Declaration.initializes(defined, definition);
         boolean nullInitializer = initializer && nullInitializer(element);
         if (declaration.storage() == ExtractedCpgPath.Declaration.Storage.STATIC) {
             if (initializer) {
                 requireAssignmentBeforeRead(symbol, element, context,
-                        "pointer " + symbol.id() + " is a static local and is read before a"
+                        "pointer '" + symbol.name() + "' is a static local and is read before a"
                                 + " statement assignment on the path; its initializer does not"
                                 + " run on every call, and its value may come from an earlier"
                                 + " call, which is not modelled");
@@ -361,7 +372,7 @@ public final class CpgToPathTranslator {
         }
         if (nullInitializer && declaration.storage() == ExtractedCpgPath.Declaration.Storage.UNKNOWN) {
             requireAssignmentBeforeRead(symbol, element, context,
-                    "pointer " + symbol.id() + " is initialized with NULL at its declaration"
+                    "pointer '" + symbol.name() + "' is initialized with NULL at its declaration"
                             + " and read before any assignment on the path; the slice does not"
                             + " show whether it has static storage, in which case the"
                             + " initializer does not run on every call");
@@ -376,10 +387,27 @@ public final class CpgToPathTranslator {
                 : new PointerValue.UninitializedPtr(), false);
     }
 
-    private static boolean isStatic(CpgNode.Symbol symbol, ExtractedCpgPath path) {
+    private static boolean startsUninitialized(CpgNode.Symbol symbol, ExtractedCpgPath path) {
         ExtractedCpgPath.Declaration declaration = path.declarations().get(symbol.id());
-        return declaration != null
-                && declaration.storage() == ExtractedCpgPath.Declaration.Storage.STATIC;
+        return declaration != null && declaration.startsUninitialized();
+    }
+
+    private static String undeterminedMessage(CpgNode.Symbol symbol, ExtractedCpgPath path) {
+        ExtractedCpgPath.Declaration declaration = Objects.requireNonNull(
+                path.declarations().get(symbol.id()), "declaration of " + symbol.id());
+        String pointer = "pointer '" + symbol.name() + "'";
+        if (declaration.storage() == ExtractedCpgPath.Declaration.Storage.STATIC) {
+            return pointer + " is a static local and is read without any assignment on the path;"
+                    + " its value may come from an earlier call, which is not modelled";
+        }
+        if (declaration.storage() != ExtractedCpgPath.Declaration.Storage.UNKNOWN
+                && declaration.addressTaken()) {
+            return pointer + " is read without any assignment on the path and its address is taken"
+                    + " in the function, so it may be assigned through that address; the slice does"
+                    + " not show such writes and its value is undetermined";
+        }
+        return pointer + " is read without any assignment on the path; the slice does not show"
+                + " whether it is initialized, so its value is undetermined";
     }
 
     private static void requireAssignmentBeforeRead(
@@ -693,8 +721,9 @@ public final class CpgToPathTranslator {
             if (definitions.isEmpty()) continue;
             CpgPathElement definition = reachingDefinition(definitions, seen);
             if (definition == null) {
+                if (startsUninitialized(use, context.path())) continue;
                 throw unsupported(Reason.UNDETERMINED_DECLARATION_STATE, element,
-                        "pointer " + use.id() + " is used before its first definition");
+                        "pointer '" + use.name() + "' is used before its first definition");
             }
             if (!element.dataDependencyIds().contains(definition.nodeId())) {
                 throw unsupported(Reason.INCONSISTENT_PATH_DATA, element,
@@ -1276,7 +1305,9 @@ public final class CpgToPathTranslator {
     private static OperationPhase phase(CpgPathElement element, Context context) {
         return switch (element.category()) {
             case PATH_CONDITION -> element.uses().stream()
-                    .anyMatch(symbol -> context.definitions().containsKey(symbol.id()))
+                    .anyMatch(symbol -> context.definitions().containsKey(symbol.id())
+                            || (symbol.pointerDepth() > 0
+                                    && context.path().declarations().containsKey(symbol.id())))
                     || followsHeapMutation(element, context)
                     ? OperationPhase.RUNTIME_PATH_OPERATION
                     : OperationPhase.INITIAL_STATE_CONSTRAINT;
@@ -1338,7 +1369,9 @@ public final class CpgToPathTranslator {
             DeclaredState state) {
         String text = "declaration of local pointer '" + variable + "' before "
                 + element.nodeId();
-        if (state == null || !state.initializer()) return text;
+        if (state == null) return text;
+        if (state.note() != null) return text + state.note();
+        if (!state.initializer()) return text;
         return state.initial() instanceof PointerValue.NullPtr
                 ? text + ", initialized with NULL by it"
                 : text + ", initialized by it";

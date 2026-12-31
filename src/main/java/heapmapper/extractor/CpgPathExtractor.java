@@ -120,7 +120,8 @@ public final class CpgPathExtractor {
                     declarations.put(symbol.id(), new ExtractedCpgPath.Declaration(
                             node.location(),
                             fact == null ? hasInitializer(slice, symbol) : fact.initialized(),
-                            storage(fact)));
+                            storage(fact),
+                            fact == null || fact.addressTaken()));
                 }));
         return declarations;
     }
