@@ -1,0 +1,21 @@
+=================================================================
+==PID==ERROR: AddressSanitizer: attempting double-free on 0xADDR in thread T0:
+    #0 0xADDR in free (double_free+0xADDR) (BuildId: 91df1f07073cd7e83801a160f93dfd6550cef4f6)
+    #1 0xADDR in main double_free.c:14:5
+    #2 0xADDR  (/lib/x86_64-linux-gnu/libc.so.6+0xADDR) (BuildId: c546e4e435647e59d2bd32b6a811346b05c8ccd7)
+    #3 0xADDR in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0xADDR) (BuildId: c546e4e435647e59d2bd32b6a811346b05c8ccd7)
+    #4 0xADDR in _start (double_free+0xADDR) (BuildId: 91df1f07073cd7e83801a160f93dfd6550cef4f6)
+
+0xADDR is located 0 bytes inside of 16-byte region [0xADDR,0xADDR)
+freed by thread T0 here:
+    #0 0xADDR in free (double_free+0xADDR) (BuildId: 91df1f07073cd7e83801a160f93dfd6550cef4f6)
+    #1 0xADDR in main double_free.c:13:5
+    #2 0xADDR  (/lib/x86_64-linux-gnu/libc.so.6+0xADDR) (BuildId: c546e4e435647e59d2bd32b6a811346b05c8ccd7)
+
+previously allocated by thread T0 here:
+    #0 0xADDR in __interceptor_malloc (double_free+0xADDR) (BuildId: 91df1f07073cd7e83801a160f93dfd6550cef4f6)
+    #1 0xADDR in main double_free.c:9:26
+    #2 0xADDR  (/lib/x86_64-linux-gnu/libc.so.6+0xADDR) (BuildId: c546e4e435647e59d2bd32b6a811346b05c8ccd7)
+
+SUMMARY: AddressSanitizer: double-free (double_free+0xADDR) (BuildId: 91df1f07073cd7e83801a160f93dfd6550cef4f6) in free
+==PID==ABORTING

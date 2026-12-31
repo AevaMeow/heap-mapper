@@ -38,7 +38,12 @@ public record ExecutableTestConfiguration(
     }
 
     public Map<String, String> runtimeEnvironment() {
-        return Map.of("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1:hard_rss_limit_mb="
+        return runtimeEnvironment(false);
+    }
+
+    public Map<String, String> runtimeEnvironment(boolean leakCheck) {
+        return Map.of("ASAN_OPTIONS", "detect_leaks=" + (leakCheck ? 1 : 0)
+                + ":halt_on_error=1:abort_on_error=1:symbolize=1:hard_rss_limit_mb="
                 + Math.max(1, memoryLimitBytes / (1024 * 1024)));
     }
 

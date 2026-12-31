@@ -1,6 +1,7 @@
 package heapmapper.execution;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -26,6 +27,37 @@ public final class NativeTools {
     }
 
     public record Exit(int code, boolean timedOut, boolean outputLimitExceeded) {}
+
+    public record Captured(int code, String stdout, String stderr, boolean timedOut, boolean outputLimitExceeded) {
+
+        public String combinedOutput() {
+            if (stdout.isBlank()) return stderr;
+            if (stderr.isBlank()) return stdout;
+            return stdout + System.lineSeparator() + stderr;
+        }
+    }
+
+    public static Captured runCaptured(
+            List<String> command,
+            Path directory,
+            Map<String, String> environment,
+            Duration timeout,
+            long maxBytes) throws IOException {
+        Path stdoutFile = Files.createTempFile(directory, "stdout-", ".log");
+        Path stderrFile = Files.createTempFile(directory, "stderr-", ".log");
+        try {
+            Exit exit = run(command, directory, environment, timeout, maxBytes, stdoutFile, stderrFile);
+            return new Captured(
+                    exit.code(),
+                    Files.readString(stdoutFile, StandardCharsets.UTF_8),
+                    Files.readString(stderrFile, StandardCharsets.UTF_8),
+                    exit.timedOut(),
+                    exit.outputLimitExceeded());
+        } finally {
+            Files.deleteIfExists(stdoutFile);
+            Files.deleteIfExists(stderrFile);
+        }
+    }
 
     public static int exactLineIndex(String output, String value) {
         int offset = 0;

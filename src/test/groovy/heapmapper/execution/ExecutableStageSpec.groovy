@@ -21,13 +21,34 @@ import spock.lang.Unroll
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
+import java.util.Set
+import java.util.UUID
 
+import static heapmapper.execution.InputOwnership.FUNCTION_OWNED
+import static heapmapper.execution.InputOwnership.HARNESS_OWNED
+import static heapmapper.execution.InputOwnership.UNSPECIFIED
+import static heapmapper.execution.LeakCheckStatus.INCOMPLETE
+import static heapmapper.execution.LeakCheckStatus.NOT_APPLICABLE
+import static heapmapper.execution.LeakCheckStatus.NOT_REPORTED
+import static heapmapper.execution.LeakCheckStatus.OWNERSHIP_UNSPECIFIED
+import static heapmapper.execution.LeakCheckStatus.OTHER_DIAGNOSTIC
+import static heapmapper.execution.LeakCheckStatus.REPORTED
+import static heapmapper.execution.LeakCheckStatus.UNAVAILABLE
+import static heapmapper.execution.LeakRefusalReason.CPP_TARGET
+import static heapmapper.execution.LeakRefusalReason.EXECUTION_UNSUPPORTED
+import static heapmapper.execution.LeakRefusalReason.FUNCTION_OWNED_UNSUPPORTED
+import static heapmapper.execution.LeakRefusalReason.PATH_RELEASES_INPUT
+import static heapmapper.execution.LeakSanitizerAvailability.Status.AVAILABLE
 import static heapmapper.generator.GeneratedTestData.ValueOrigin.BACKEND_WITNESS
 import static heapmapper.generator.GeneratedTestData.ValueOrigin.UNCONSTRAINED_DEFAULT
 
 @Requires({ Files.isExecutable(Path.of("/usr/bin/clang")) })
 class ExecutableStageSpec extends Specification {
+
+    @spock.lang.TempDir
+    Path temp
 
     private static final StructureModel CELL = new StructureModel("Cell", [
         FieldModel.intField("value"),
@@ -410,6 +431,457 @@ class ExecutableStageSpec extends Specification {
         expect:
         stage().execute(request(source, 9, 18, invalid)).status() ==
             ExecutableTestResult.Status.UNSUPPORTED
+    }
+
+    def "the leak check is not requested by default and the run keeps its environment"() {
+        given:
+        def source = fixture("safe.c")
+
+        when:
+        def result = stage().execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.leakCheck().status() == LeakCheckStatus.NOT_REQUESTED
+        !result.leakCheck().requested()
+        !result.leakCheck().applied()
+        result.leakCheck().ownership() == UNSPECIFIED
+        result.leakCheck().availability() == null
+        result.leakCheck().refusalReason() == null
+        result.leakCheck().modelReleasedInputObjects().isEmpty()
+        stageConfiguration().runtimeEnvironment().get("ASAN_OPTIONS").startsWith("detect_leaks=0")
+    }
+
+    def "HARNESS_OWNED releases #count input object(s) after the target and LeakSanitizer reports nothing"() {
+        given:
+        def source = fixture("safe.c")
+        def data = objects.size() == 1 ? safeData(source, 9, 18) : graphData(source, 9, 18, objects)
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 9, 18, data))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.diagnostic() == "execution reached the target marker without an ASan error"
+        result.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+        result.leakCheck().requested()
+        result.leakCheck().applied()
+        result.leakCheck().ownership() == HARNESS_OWNED
+        result.leakCheck().targetReached()
+        result.leakCheck().exitCode() == 0
+        !result.leakCheck().timedOut()
+        !result.leakCheck().outputLimitExceeded()
+        result.leakCheck().leakedObjects() == null
+        result.leakCheck().reportLines().isEmpty()
+        result.leakCheck().refusalReason() == null
+        result.leakCheck().modelReleasedInputObjects().isEmpty()
+        result.leakCheck().availability().status() == AVAILABLE
+        result.leakCheck().diagnostic().contains("not a proof that no leak exists")
+        result.leakCheck().diagnostic().contains("user contract for the whole call, the model covers the path up to the target only")
+
+        where:
+        count | objects
+        1     | [graphObject("object_1", 7, nullPointer())]
+        2     | [graphObject("object_1", 7, objectReference("object_2")), graphObject("object_2", 19, nullPointer())]
+        3     | [graphObject("object_1", 7, objectReference("object_2")), graphObject("object_2", 19, objectReference("object_3")), graphObject("object_3", 3, nullPointer())]
+        3     | [graphObject("object_1", 7, objectReference("object_2")), graphObject("object_2", 19, objectReference("object_3")), graphObject("object_3", 3, objectReference("object_1"))]
+    }
+
+    def "two generated objects that denote one input identity through the root are released once each"() {
+        given:
+        def source = fixture("safe.c")
+        def data = data(source, 9, 18, objectReference("object_2"),
+                [object("object_1", nullPointer()), graphObject("object_2", 19, objectReference("object_1"))],
+                ResultStatus.SAFE, null)
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 9, 18, data))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+    }
+
+    def "a function that releases its own allocation after the target keeps HARNESS_OWNED clean"() {
+        given:
+        def source = fixture("frees_own_allocation.c")
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 14, 18, safeData(source, 14, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+        result.leakCheck().leakedObjects() == null
+    }
+
+    def "HARNESS_OWNED is not applicable when the modelled path releases an input object, and the harness releases nothing"() {
+        given:
+        def source = fixture("free_linked.c")
+        def data = linkedFreeData(source, 10, 5)
+        def request = new ExecutableTestRequest(source,
+                freeSlice(source, 10, 5, true, false, "builtin:void"), data, ["object_2"] as Set)
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request)
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == LeakCheckStatus.NOT_APPLICABLE
+        !result.leakCheck().applied()
+        result.leakCheck().refusalReason() == PATH_RELEASES_INPUT
+        result.leakCheck().modelReleasedInputObjects() == ["object_2"]
+        result.leakCheck().diagnostic().contains("releases [object_2]")
+        result.leakCheck().diagnostic().contains("during the whole call")
+        !result.runtimeOutput().contains("double-free")
+    }
+
+    def "HARNESS_OWNED on a function that releases the input only after the target: the model cannot see it, the run shows the contradiction"() {
+        given:
+        def source = fixture("free_after_target.c")
+
+        when:
+        def owned = leakStage(HARNESS_OWNED).execute(request(source, 10, 18, safeData(source, 10, 18)))
+        def unspecified = leakStage(UNSPECIFIED).execute(request(source, 10, 18, safeData(source, 10, 18)))
+        def ordinary = stage().execute(request(source, 10, 18, safeData(source, 10, 18)))
+
+        then: 'the contract is the user\'s, the model only covers the path up to the target'
+        owned.status() == ExecutableTestResult.Status.UNRELATED_ASAN_ERROR
+        owned.markerReached()
+        owned.sanitizerViolationKind() == ViolationKind.DOUBLE_FREE
+        owned.exitCode() == 134
+        owned.leakCheck().status() == OTHER_DIAGNOSTIC
+        owned.leakCheck().applied()
+        owned.leakCheck().targetReached()
+        owned.leakCheck().exitCode() == 134
+        owned.leakCheck().refusalReason() == null
+        owned.leakCheck().modelReleasedInputObjects().isEmpty()
+        owned.leakCheck().leakedObjects() == null
+        owned.leakCheck().diagnostic().contains("under HARNESS_OWNED a double-free report")
+        owned.leakCheck().diagnostic().contains("up to the target does not show")
+
+        and: 'without the contract the same program is an ordinary run with nothing to report'
+        unspecified.status() == ExecutableTestResult.Status.TARGET_REACHED
+        unspecified.exitCode() == 0
+        unspecified.leakCheck().status() == OWNERSHIP_UNSPECIFIED
+        unspecified.leakCheck().modelReleasedInputObjects().isEmpty()
+
+        and: 'the default mode is unchanged'
+        ordinary.status() == ExecutableTestResult.Status.TARGET_REACHED
+        ordinary.exitCode() == 0
+        ordinary.leakCheck().status() == LeakCheckStatus.NOT_REQUESTED
+    }
+
+    def "FUNCTION_OWNED is a typed refusal and the run keeps the default harness"() {
+        given:
+        def source = fixture("safe.c")
+
+        when:
+        def result = leakStage(FUNCTION_OWNED).execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == LeakCheckStatus.NOT_APPLICABLE
+        !result.leakCheck().applied()
+        result.leakCheck().ownership() == FUNCTION_OWNED
+        result.leakCheck().refusalReason() == FUNCTION_OWNED_UNSUPPORTED
+        result.leakCheck().diagnostic().contains("FUNCTION_OWNED is not supported in this version")
+        result.leakCheck().diagnostic().contains("in the probes of the leak check")
+    }
+
+    def "UNSPECIFIED ownership runs LeakSanitizer without becoming a statement about the input objects"() {
+        given:
+        def source = fixture("safe.c")
+
+        when:
+        def result = leakStage(UNSPECIFIED).execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == OWNERSHIP_UNSPECIFIED
+        result.leakCheck().applied()
+        result.leakCheck().ownership() == UNSPECIFIED
+        result.leakCheck().diagnostic().contains("ownership of the input objects is not defined")
+        result.leakCheck().diagnostic().contains("not a proof that no leak exists")
+    }
+
+    def "HARNESS_OWNED is supported for C targets only"() {
+        given:
+        def source = fixture("cpp_graph.cpp")
+        def data = graphData(source, 20, 11, [graphObject("object_1", 7, nullPointer())])
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 20, 11, data))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.leakCheck().status() == LeakCheckStatus.NOT_APPLICABLE
+        result.leakCheck().refusalReason() == CPP_TARGET
+        result.leakCheck().diagnostic().contains("supported for C targets only")
+        result.leakCheck().availability() == null
+    }
+
+    def "a runtime without LeakSanitizer makes the check unavailable while the run itself proceeds"() {
+        given:
+        def source = fixture("safe.c")
+        def configuration = new ExecutableTestConfiguration(
+                script(controlProgram('echo "LeakSanitizer is not supported on this platform!" >&2; exit 0')),
+                Duration.ofSeconds(10), Duration.ofSeconds(20), Duration.ofSeconds(5),
+                4 * 1024 * 1024, 512L * 1024 * 1024)
+
+        when:
+        def result = new ExecutableStage(configuration, new LeakCheckMode(true, HARNESS_OWNED))
+                .execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == UNAVAILABLE
+        !result.leakCheck().applied()
+        result.leakCheck().targetReached()
+        result.leakCheck().availability().status() == LeakSanitizerAvailability.Status.TOOL_UNAVAILABLE
+        result.leakCheck().diagnostic().startsWith("LeakSanitizer is not available (TOOL_UNAVAILABLE): the sanitizer runtime reports:")
+        !result.runtimeOutput().contains("not supported on this platform")
+        stageConfiguration().runtimeEnvironment().get("ASAN_OPTIONS").contains("detect_leaks=0")
+    }
+
+    def "the toolchain check reports #status when #situation"() {
+        given:
+        def source = fixture("safe.c")
+        def compiler = situation == "the compiler is missing"
+                ? temp.resolve("missing-clang").toString()
+                : script(body)
+        def configuration = new ExecutableTestConfiguration(compiler,
+                Duration.ofSeconds(10), Duration.ofSeconds(3), Duration.ofSeconds(5),
+                4 * 1024 * 1024, 512L * 1024 * 1024)
+
+        when:
+        def result = new ExecutableStage(configuration, new LeakCheckMode(true, HARNESS_OWNED))
+                .execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        result.status() == execution
+        result.leakCheck().status() == UNAVAILABLE
+        !result.leakCheck().applied()
+        result.leakCheck().requested()
+        result.leakCheck().ownership() == HARNESS_OWNED
+        result.leakCheck().availability().status() == status
+        result.leakCheck().diagnostic().startsWith("LeakSanitizer is not available (" + status.name() + "): " + detail)
+        result.leakCheck().leakedObjects() == null
+
+        where:
+        situation                              | body                              | status                                  | detail                                  | execution
+        "the compiler is missing"              | null                               | LeakSanitizerAvailability.Status.COMPILER_MISSING          | "the compiler cannot be started: "      | ExecutableTestResult.Status.TEST_FAILURE
+        "the sanitizer flags are not accepted" | FAKE_FLAGS                         | LeakSanitizerAvailability.Status.UNSUPPORTED_FLAGS         | "the compiler does not accept the sanitizer flags: " | ExecutableTestResult.Status.TEST_FAILURE
+        "the runtime library is not linked"    | FAKE_RUNTIME                       | LeakSanitizerAvailability.Status.RUNTIME_LIBRARY_MISSING | "the sanitizer runtime library is not linked: " | ExecutableTestResult.Status.COMPILE_ERROR
+        "linking fails for another reason"     | FAKE_LINKER                        | LeakSanitizerAvailability.Status.LINK_ERROR               | "linking the control program failed: "  | ExecutableTestResult.Status.COMPILE_ERROR
+        "the runtime library cannot be loaded" | controlProgram('echo "error while loading shared libraries: libasan.so.5: cannot open shared object file: No such file or directory" >&2; exit 127') | LeakSanitizerAvailability.Status.RUNTIME_LIBRARY_MISSING | "the sanitizer runtime library cannot be loaded: " | ExecutableTestResult.Status.TARGET_REACHED
+        "the control program does not start"   | controlProgram('', '#!/nonexistent/interpreter') | LeakSanitizerAvailability.Status.START_ERROR              | "the control program did not start: exit code 127" | ExecutableTestResult.Status.TARGET_REACHED
+        "the control program is terminated by a signal" | controlProgram('kill -TERM $$') | LeakSanitizerAvailability.Status.START_ERROR          | "the control program was terminated by a signal: exit code 143" | ExecutableTestResult.Status.TARGET_REACHED
+        "the control program ends incorrectly" | controlProgram('exit 2')          | LeakSanitizerAvailability.Status.CONTROL_FAILED          | "the control program ended with exit code 2" | ExecutableTestResult.Status.TARGET_REACHED
+        "the control program gets a sanitizer error" | controlProgram('echo "==1==ERROR: AddressSanitizer: CHECK failed" >&2; exit 1') | LeakSanitizerAvailability.Status.TOOL_UNAVAILABLE | "the sanitizer runtime reported an error for the clean control program: " | ExecutableTestResult.Status.TARGET_REACHED
+    }
+
+    def "the toolchain is checked once per stage whatever the number of targets"() {
+        given:
+        def source = fixture("safe.c")
+        def count = temp.resolve("probe-count.log")
+        def stage = new ExecutableStage(
+                stageConfiguration(script(COUNTING_COMPILER.replace('@COUNT@', count.toString()))),
+                new LeakCheckMode(true, HARNESS_OWNED))
+
+        when:
+        def first = stage.execute(request(source, 9, 18, safeData(source, 9, 18)))
+        def second = stage.execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        first.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+        second.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+        first.leakCheck().availability() == second.leakCheck().availability()
+        first.leakCheck().availability().status() == AVAILABLE
+        Files.readString(count).readLines() == ["probe"]
+    }
+
+    def "the leak result names the reason when the test program was #reason"() {
+        given:
+        def configuration = new ExecutableTestConfiguration("/usr/bin/clang",
+                Duration.ofSeconds(10), Duration.ofSeconds(20),
+                reason == "interrupted by the timeout" ? Duration.ofMillis(200) : Duration.ofSeconds(5),
+                4 * 1024 * 1024, 512 * 1024 * 1024)
+        def source = fixture(reason == "not built" ? "compile_error.c" : "timeout.c")
+
+        when:
+        def result = new ExecutableStage(configuration, new LeakCheckMode(true, HARNESS_OWNED))
+                .execute(request(source, line, 18, safeData(source, line, 18)))
+
+        then:
+        result.status() == status
+        result.leakCheck().status() == INCOMPLETE
+        result.leakCheck().applied() == applied
+        result.leakCheck().timedOut() == timedOut
+        result.leakCheck().diagnostic().startsWith("the test program was not built") == notBuilt
+        result.leakCheck().availability().status() == AVAILABLE
+
+        where:
+        reason                       | status                                   | line | applied | timedOut | notBuilt
+        "not built"                  | ExecutableTestResult.Status.COMPILE_ERROR | 12   | false    | false    | true
+        "interrupted by the timeout" | ExecutableTestResult.Status.TIMEOUT      | 10   | true     | true     | false
+    }
+
+    def "runtime output above the limit makes the leak check incomplete, not a clean result"() {
+        given:
+        def source = fixture("output_limit.c")
+        def configuration = new ExecutableTestConfiguration("/usr/bin/clang", Duration.ofSeconds(10),
+                Duration.ofSeconds(20), Duration.ofSeconds(5), 4 * 1024 * 1024, 512L * 1024 * 1024)
+
+        when:
+        def result = new ExecutableStage(configuration, new LeakCheckMode(true, HARNESS_OWNED))
+                .execute(request(source, 10, 18, safeData(source, 10, 18)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TEST_FAILURE
+        result.markerReached()
+        result.leakCheck().status() == INCOMPLETE
+        result.leakCheck().applied()
+        result.leakCheck().outputLimitExceeded()
+        !result.leakCheck().timedOut()
+        result.leakCheck().leakedObjects() == null
+        result.leakCheck().diagnostic().contains("exceeded the configured limit")
+    }
+
+    def "a run that does not reach the target keeps the leak observation apart from the target"() {
+        given:
+        def source = fixture("not_reached.c")
+        def data = data(source, 10, 18, new GeneratedTestData.NullPointer(BACKEND_WITNESS),
+            [], ResultStatus.VIOLATION, ViolationKind.NULL_DEREFERENCE)
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 10, 18, data))
+
+        then:
+        result.status() == ExecutableTestResult.Status.TARGET_NOT_REACHED
+        result.exitCode() == 0
+        result.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+        result.leakCheck().targetReached() == false
+        result.leakCheck().exitCode() == 0
+        result.leakCheck().diagnostic().contains("the target was not reached in this run")
+    }
+
+    def "a target that cannot be executed makes the leak check not applicable"() {
+        given:
+        def source = fixture("safe.c")
+
+        when:
+        def result = leakStage(HARNESS_OWNED).execute(request(source, 9, 17, safeData(source, 9, 17)))
+
+        then:
+        result.status() == ExecutableTestResult.Status.UNSUPPORTED
+        result.leakCheck().status() == LeakCheckStatus.NOT_APPLICABLE
+        result.leakCheck().refusalReason() == EXECUTION_UNSUPPORTED
+        result.leakCheck().diagnostic().startsWith("execution is unsupported, so the leak check was not run")
+    }
+
+    def "the leak result of one run does not leak into the next run of the same stage"() {
+        given:
+        def source = fixture("safe.c")
+        def stage = leakStage(HARNESS_OWNED)
+
+        when:
+        def first = stage.execute(request(source, 9, 18, safeData(source, 9, 18)))
+        def second = stage.execute(request(source, 9, 18, safeData(source, 9, 18)))
+
+        then:
+        first.leakCheck() == second.leakCheck()
+        first.leakCheck().status() == LeakCheckStatus.NOT_REPORTED
+    }
+
+    private static final String FAKE_FLAGS = '''#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in
+        *sanitize*) echo "fake-clang: error: unsupported option '-fsanitize=address' for target 'x86_64-unknown-linux-gnu'" >&2; exit 1 ;;
+    esac
+done
+exec /usr/bin/clang "$@"
+'''
+
+    private static final String FAKE_RUNTIME = '''#!/bin/sh
+syntax=0
+for argument in "$@"; do
+    [ "$argument" = "-fsyntax-only" ] && syntax=1
+done
+if [ "$syntax" = "0" ]; then
+    echo "/usr/bin/ld: cannot find -lclang_rt.asan-x86_64: No such file or directory" >&2
+    echo "clang: error: linker command failed with exit code 1 (use -v to see invocation)" >&2
+    exit 1
+fi
+exec /usr/bin/clang "$@"
+'''
+
+    private static final String FAKE_LINKER = '''#!/bin/sh
+syntax=0
+for argument in "$@"; do
+    [ "$argument" = "-fsyntax-only" ] && syntax=1
+done
+if [ "$syntax" = "0" ]; then
+    echo "/usr/bin/ld: cannot find crt1.o: No such file or directory" >&2
+    echo "collect2: error: ld returned 1 exit status" >&2
+    exit 1
+fi
+exec /usr/bin/clang "$@"
+'''
+
+    private static final String CONTROL_PROGRAM_COMPILER = '''#!/bin/sh
+output=""
+previous=""
+for argument in "$@"; do
+    [ "$previous" = "-o" ] && output="$argument"
+    previous="$argument"
+done
+case "$output" in
+    *leak-check-control)
+        printf '@PROGRAM@\n' > "$output"
+        chmod +x "$output"
+        exit 0 ;;
+esac
+exec /usr/bin/clang "$@"
+'''
+
+    private static String controlProgram(String body, String interpreter = '#!/bin/sh') {
+        CONTROL_PROGRAM_COMPILER.replace('@PROGRAM@', (interpreter + '\n' + body).replace("'", "'\\''"))
+    }
+
+    private static final String COUNTING_COMPILER = '''#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in
+        *leak-check-control.c) echo probe >> '@COUNT@' ;;
+    esac
+done
+exec /usr/bin/clang "$@"
+'''
+
+    private String script(String text) {
+        def file = Files.writeString(temp.resolve("fake-clang-" + UUID.randomUUID()), text)
+        Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"))
+        file.toString()
+    }
+
+    private static ExecutableTestConfiguration stageConfiguration() {
+        stageConfiguration("/usr/bin/clang")
+    }
+
+    private static ExecutableTestConfiguration stageConfiguration(String compiler) {
+        new ExecutableTestConfiguration(compiler, Duration.ofSeconds(10), Duration.ofSeconds(20),
+                Duration.ofSeconds(5), 4 * 1024 * 1024, 512 * 1024 * 1024)
+    }
+
+    private static ExecutableStage leakStage(InputOwnership ownership) {
+        new ExecutableStage(stageConfiguration(), new LeakCheckMode(true, ownership))
     }
 
     private static ExecutableStage stage() {

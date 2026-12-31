@@ -6,6 +6,10 @@ import heapmapper.cpg.OperationCandidate;
 import heapmapper.cpg.TargetPoint;
 import heapmapper.execution.ControlArtifactExport;
 import heapmapper.execution.ExecutableStage;
+import heapmapper.execution.ExecutableTestConfiguration;
+import heapmapper.execution.InputOwnership;
+import heapmapper.execution.LeakCheckResult;
+import heapmapper.execution.LeakCheckMode;
 import heapmapper.frontend.JoernSessionMetrics;
 import heapmapper.frontend.JoernSourceFrontend;
 import heapmapper.frontend.JoernSourceSession;
@@ -23,12 +27,14 @@ import heapmapper.reachability.ReachabilityChangeAnalyzer;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.io.PrintStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /** Routes one source file through discovery and the existing per-target pipeline. */
@@ -69,10 +75,11 @@ final class AnalyzeSourceCommand {
                 var export = options.outputDir() == null ? null : new ControlArtifactExport(
                         options.outputDir(), session.sourceDigest(options.source()), targets);
                 if (export != null) preparation.entries().forEach(export::recordPreparation);
-                var stage = new ExecutableStage();
+                var stage = new ExecutableStage(ExecutableTestConfiguration.defaults(), options.leakCheck());
                 SourceTargetExecutionResult execution = options.execute()
                         ? new SourceTargetExecutionOrchestrator(request -> stage.execute(request, export)).process(preparation)
                         : null;
+                Map<Integer, String> leakLogs = saveLeakLogs(options, execution);
 
                 Map<String, Object> report = report(
                         options,
@@ -81,6 +88,7 @@ final class AnalyzeSourceCommand {
                         preparation,
                         execution,
                         export,
+                        leakLogs,
                         session.language(),
                         session.metrics(),
                         elapsed(started));
@@ -129,11 +137,20 @@ final class AnalyzeSourceCommand {
                 : configuredJoern;
         boolean execute = false;
         Path outputDir = null;
+        boolean checkLeaks = false;
+        InputOwnership ownership = InputOwnership.UNSPECIFIED;
+        boolean ownershipGiven = false;
 
         for (int index = 0; index < args.length; index++) {
             switch (args[index]) {
                 case "--joern-cli" -> joernCli = optionValue(args, ++index, "--joern-cli");
                 case "--execute" -> execute = true;
+                case "--check-leaks" -> checkLeaks = true;
+                case "--input-ownership" -> {
+                    if (ownershipGiven) throw new IllegalArgumentException("duplicate --input-ownership");
+                    ownership = LeakCheckMode.ownership(optionValue(args, ++index, "--input-ownership"));
+                    ownershipGiven = true;
+                }
                 case "--output-dir" -> {
                     if (outputDir != null) throw new IllegalArgumentException("duplicate --output-dir");
                     String value = optionValue(args, ++index, "--output-dir");
@@ -157,6 +174,20 @@ final class AnalyzeSourceCommand {
         if (source == null) {
             throw new IllegalArgumentException("analyze-source requires a C or C++ source file");
         }
+        if ((checkLeaks || ownershipGiven) && !execute) {
+            throw new IllegalArgumentException(
+                    "--check-leaks and --input-ownership require --execute");
+        }
+        if (checkLeaks && !ownershipGiven) {
+            System.err.println("heap-mapper: --check-leaks without --input-ownership: the ownership of the"
+                    + " input objects is not defined, LeakSanitizer will run but its result is not a"
+                    + " statement about input objects");
+        }
+        if (checkLeaks && ownership == InputOwnership.HARNESS_OWNED) {
+            System.err.println("heap-mapper: --input-ownership HARNESS_OWNED is a contract given by the user for"
+                    + " the whole call: the function does not release input objects; the model checks the path"
+                    + " up to the target operation only");
+        }
         if (joernCli == null) {
             throw new IllegalArgumentException(
                     "analyze-source requires --joern-cli or -Dheapmapper.joern.cli");
@@ -174,7 +205,8 @@ final class AnalyzeSourceCommand {
                     "Joern CLI directory must contain executable joern-parse and joern: "
                             + joernPath);
         }
-        return new Options(sourcePath, language, joernPath, execute, outputDir);
+        return new Options(sourcePath, language, joernPath, execute, outputDir,
+                new LeakCheckMode(checkLeaks, ownership));
     }
 
     private static String optionValue(String[] args, int index, String option) {
@@ -184,6 +216,25 @@ final class AnalyzeSourceCommand {
         return args[index];
     }
 
+    private static Map<Integer, String> saveLeakLogs(
+            Options options, SourceTargetExecutionResult execution) throws IOException {
+        Map<Integer, String> logs = new LinkedHashMap<>();
+        if (execution == null || options.outputDir() == null) return logs;
+        if (Files.exists(options.outputDir().resolve("report.json"), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("output directory already has a published report");
+        }
+        for (int index = 0; index < execution.entries().size(); index++) {
+            var executionResult = execution.entries().get(index).execution();
+            if (executionResult == null || !executionResult.leakCheck().requested()
+                    || executionResult.leakCheck().exitCode() == null) continue;
+            Files.createDirectories(options.outputDir());
+            String name = String.format(Locale.ROOT, "leak-check-%03d.log", index + 1);
+            Files.writeString(options.outputDir().resolve(name), executionResult.runtimeOutput());
+            logs.put(index, name);
+        }
+        return logs;
+    }
+
     private static Map<String, Object> report(
             Options options,
             int discoveredCandidates,
@@ -191,6 +242,7 @@ final class AnalyzeSourceCommand {
             SourceTargetBatchResult preparation,
             SourceTargetExecutionResult execution,
             ControlArtifactExport export,
+            Map<Integer, String> leakLogs,
             SourceLanguage language,
             JoernSessionMetrics metrics,
             long totalNanos) {
@@ -200,7 +252,7 @@ final class AnalyzeSourceCommand {
         report.put("language", language.name());
         report.put("mode", options.execute() ? "GENERATE_AND_EXECUTE" : "GENERATE_ONLY");
         report.put("discovered_candidates", discoveredCandidates);
-        report.put("targets", targetReports(kinds, preparation, execution, export));
+        report.put("targets", targetReports(kinds, preparation, execution, export, leakLogs));
         report.put("timings", timingReport(metrics, totalNanos));
         return report;
     }
@@ -208,7 +260,8 @@ final class AnalyzeSourceCommand {
     private static List<Map<String, Object>> targetReports(
             Map<TargetPoint, OperationCandidate.Kind> kinds,
             SourceTargetBatchResult preparation,
-            SourceTargetExecutionResult execution, ControlArtifactExport export) {
+            SourceTargetExecutionResult execution, ControlArtifactExport export,
+            Map<Integer, String> leakLogs) {
         var results = new ArrayList<Map<String, Object>>(preparation.entries().size());
         for (int index = 0; index < preparation.entries().size(); index++) {
             SourceTargetBatchResult.TargetResult prepared = preparation.entries().get(index);
@@ -225,6 +278,11 @@ final class AnalyzeSourceCommand {
             target.put("column", prepared.target().location().column());
             target.put("preparation", preparationReport(prepared));
             target.put("execution", executed == null ? null : executionReport(executed));
+            if (executed != null) {
+                target.put("leak_check", leakCheckReport(
+                        executed.execution() == null ? LeakCheckResult.NOT_REQUESTED : executed.execution().leakCheck(),
+                        leakLogs.get(index)));
+            }
             if (export != null) target.put("artifacts", export.status(prepared.target()));
             if (prepared.artifacts() != null && prepared.artifacts().mappingResult() != null) {
                 target.put("reachability_at_target",
@@ -275,6 +333,34 @@ final class AnalyzeSourceCommand {
         return snapshot.undetermined().stream()
                 .map(link -> link.address() + "." + link.field() + "/" + link.reason())
                 .toList();
+    }
+
+    private static Map<String, Object> leakCheckReport(LeakCheckResult leak, String runtimeLog) {
+        var report = new LinkedHashMap<String, Object>();
+        report.put("status", leak.status().name());
+        report.put("requested", leak.requested());
+        report.put("applied", leak.applied());
+        report.put("detect_leaks", leak.applied() ? "1" : "0");
+        report.put("ownership", leak.ownership().name());
+        report.put("ownership_source", !leak.requested() ? null
+                : leak.ownership() == InputOwnership.UNSPECIFIED ? "NOT_DEFINED" : "USER_CONTRACT");
+        report.put("contract_scope", leak.requested() ? "WHOLE_CALL" : null);
+        report.put("model_released_before_target",
+                leak.requested() ? leak.modelReleasedInputObjects() : null);
+        report.put("refusal_reason", enumName(leak.refusalReason()));
+        report.put("availability", leak.availability() == null ? null
+                : Map.of("status", leak.availability().status().name(),
+                        "detail", compact(leak.availability().detail())));
+        report.put("target_reached", leak.targetReached());
+        report.put("exit_code", leak.exitCode());
+        report.put("timed_out", leak.timedOut());
+        report.put("output_limit_exceeded", leak.outputLimitExceeded());
+        report.put("leaked_objects", leak.leakedObjects());
+        report.put("leaked_bytes", leak.leakedBytes());
+        report.put("report_lines", leak.reportLines());
+        report.put("runtime_log", runtimeLog);
+        report.put("diagnostic", compact(leak.diagnostic()));
+        return report;
     }
 
     private static Map<String, Object> preparationReport(
@@ -382,5 +468,6 @@ final class AnalyzeSourceCommand {
     }
 
     private record Options(
-            Path source, SourceLanguage language, Path joernCli, boolean execute, Path outputDir) {}
+            Path source, SourceLanguage language, Path joernCli, boolean execute, Path outputDir,
+            LeakCheckMode leakCheck) {}
 }

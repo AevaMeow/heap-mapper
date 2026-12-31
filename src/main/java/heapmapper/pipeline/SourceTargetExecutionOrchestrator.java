@@ -5,6 +5,13 @@ import heapmapper.cpg.TargetPoint;
 import heapmapper.execution.ExecutableStage;
 import heapmapper.execution.ExecutableTestRequest;
 import heapmapper.execution.ExecutableTestResult;
+import heapmapper.model.LifetimeState;
+import heapmapper.model.MappingResult;
+import heapmapper.model.MemoryObject;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import heapmapper.pipeline.SourceTargetExecutionResult.CompilationStatus;
 import heapmapper.pipeline.SourceTargetExecutionResult.DiagnosticCorrelation;
 import heapmapper.pipeline.SourceTargetExecutionResult.PathVerificationStatus;
@@ -89,7 +96,25 @@ public final class SourceTargetExecutionOrchestrator {
         CpgSlice slice = preparation.artifacts().slice();
         Path source = Path.of(slice.target().point().location().file());
         return new ExecutableTestRequest(
-                source, slice, preparation.artifacts().generatedTestData());
+                source, slice, preparation.artifacts().generatedTestData(),
+                releasedInputObjects(preparation));
+    }
+
+    private static Set<String> releasedInputObjects(SourceTargetBatchResult.TargetResult preparation) {
+        MappingResult mapping = preparation.artifacts().mappingResult();
+        if (mapping == null) return Set.of();
+        Map<Integer, String> identifiers = new HashMap<>();
+        preparation.artifacts().generatedTestData().metadata().witnessPseudoAddresses()
+                .forEach((objectId, address) -> identifiers.put(address, objectId));
+        Set<String> released = new TreeSet<>();
+        mapping.inputStructure().keySet().forEach(address -> {
+            MemoryObject current = mapping.object(address);
+            if (current != null && current.lifetime() == LifetimeState.EXPIRED
+                    && identifiers.get(address) != null) {
+                released.add(identifiers.get(address));
+            }
+        });
+        return released;
     }
 
     private static ExecutableTestResult failure(String diagnostic, RuntimeException error) {

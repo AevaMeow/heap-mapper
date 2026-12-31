@@ -13,7 +13,8 @@ public record ExecutableTestResult(
         boolean expectedDiagnosticMatched,
         String diagnostic,
         String compilerOutput,
-        String runtimeOutput) {
+        String runtimeOutput,
+        LeakCheckResult leakCheck) {
 
     public enum Status {
         TARGET_REACHED,
@@ -33,5 +34,19 @@ public record ExecutableTestResult(
         Objects.requireNonNull(diagnostic, "executable test diagnostic");
         Objects.requireNonNull(compilerOutput, "compiler output");
         Objects.requireNonNull(runtimeOutput, "runtime output");
+        Objects.requireNonNull(leakCheck, "leak check result");
+    }
+
+    public ExecutableTestResult(
+            Status status,
+            boolean markerReached,
+            Integer exitCode,
+            ViolationKind sanitizerViolationKind,
+            boolean expectedDiagnosticMatched,
+            String diagnostic,
+            String compilerOutput,
+            String runtimeOutput) {
+        this(status, markerReached, exitCode, sanitizerViolationKind, expectedDiagnosticMatched,
+                diagnostic, compilerOutput, runtimeOutput, LeakCheckResult.NOT_REQUESTED);
     }
 }

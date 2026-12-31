@@ -1,0 +1,10 @@
+
+=================================================================
+==PID==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 16 byte(s) in 1 object(s) allocated from:
+    #0 0xADDR in __interceptor_malloc (leaky_list_main+0xADDR) (BuildId: 43491149ee01d69b569a07c311826d1b4c7a78db)
+    #1 0xADDR in main leaky_list_main.c:11:26
+    #2 0xADDR  (/lib/x86_64-linux-gnu/libc.so.6+0xADDR) (BuildId: c546e4e435647e59d2bd32b6a811346b05c8ccd7)
+
+SUMMARY: AddressSanitizer: 16 byte(s) leaked in 1 allocation(s).
