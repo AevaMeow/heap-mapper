@@ -304,6 +304,27 @@ class ExecutableStageSpec extends Specification {
         !result.expectedDiagnosticMatched()
     }
 
+    def "keeps an AddressSanitizer error after the reached target apart from the target: the marker is reached, the report is not correlated"() {
+        given:
+        def source = fixture("free_then_use.c")
+        def data = linkedFreeData(source, 10, 5)
+
+        when:
+        def result = stage().execute(freeRequest(source, 10, 5, data, true, false))
+
+        then:
+        result.status() == ExecutableTestResult.Status.UNRELATED_ASAN_ERROR
+        result.markerReached()
+        result.sanitizerViolationKind() == ViolationKind.USE_AFTER_FREE
+        !result.expectedDiagnosticMatched()
+        result.exitCode() == 134
+        result.diagnostic() == "AddressSanitizer reported an error not correlated with the target"
+        def marker = result.runtimeOutput().indexOf(ExecutableStage.MARKER)
+        def report = result.runtimeOutput().indexOf("ERROR: AddressSanitizer")
+        marker >= 0 && marker < report
+        result.runtimeOutput().contains(source.toString() + ":11:")
+    }
+
     def "reports a missing expected diagnostic separately from marker reach"() {
         given:
         def source = fixture("safe.c")
