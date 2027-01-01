@@ -146,11 +146,14 @@ class MainSpec extends Specification {
         and: "generation and execution results remain target-local"
         generatedReport.path("targets").collect {
             it.path("preparation").path("status").asText()
-        } == ["GENERATED", "TECHNICAL_FAILURE", "GENERATED", "GENERATED"]
+        } == ["GENERATED", "UNSUPPORTED", "GENERATED", "GENERATED"]
+        generatedReport.path("targets").collect {
+            it.path("preparation").path("reason_code").asText()
+        } == ["null", "AMBIGUOUS_TARGET", "null", "null"]
         generatedReport.path("targets").every { it.path("execution").isNull() }
         executedReport.path("targets").collect {
             it.path("preparation").path("status").asText()
-        } == ["GENERATED", "TECHNICAL_FAILURE", "GENERATED", "GENERATED"]
+        } == ["GENERATED", "UNSUPPORTED", "GENERATED", "GENERATED"]
         executedReport.path("targets").collect {
             it.path("execution").path("status").asText()
         } == ["UNSUPPORTED", "SKIPPED", "EXECUTED", "EXECUTED"]

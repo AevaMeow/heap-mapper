@@ -2,8 +2,16 @@ import io.shiftleft.codepropertygraph.generated.nodes.*
 import java.nio.file.{Files, Paths}
 import ujson.{Arr, Null, Num, Obj, Str, Value}
 
+var reasonFile: Option[String] = None
+
 def fail(message: String): Nothing =
   throw new IllegalArgumentException(message) with scala.util.control.NoStackTrace
+
+/** Reports a typed refusal to the caller before failing: the session turns a known reason into UNSUPPORTED. */
+def refuse(reason: String, message: String): Nothing = {
+  reasonFile.foreach(path => Files.writeString(Paths.get(path), ujson.write(Obj("reason" -> Str(reason), "message" -> Str(message)), indent = 0)))
+  fail(message)
+}
 
 def pointerDepth(typeName: String): Int = typeName.count(_ == '*')
 
@@ -550,8 +558,10 @@ def fieldJson(
   cpgRoot: String,
   targetLine: Int,
   targetColumn: Int,
-  outputFile: String
+  outputFile: String,
+  reasonFile: String
 ) = {
+  this.reasonFile = Option(reasonFile).filter(_.nonEmpty)
   val requestedPath = Paths.get(cpgSourceFile).toAbsolutePath.normalize
   val requestedRoot = Paths.get(cpgRoot).toAbsolutePath.normalize
   val cpgRoots = cpg.metaData.root.l.map(root => Paths.get(root).toAbsolutePath.normalize)
@@ -577,7 +587,7 @@ def fieldJson(
   if (targetCandidates.isEmpty)
     fail(s"no call expression at $sourceFile:$targetLine:${if (targetColumn == 0) "*" else targetColumn}")
   if (targetCandidates.size > 1)
-    fail(s"ambiguous target at $sourceFile:$targetLine:${if (targetColumn == 0) "*" else targetColumn}: ${targetCandidates.size} call expressions")
+    refuse("AMBIGUOUS_TARGET", s"ambiguous target at $sourceFile:$targetLine:${if (targetColumn == 0) "*" else targetColumn}: ${targetCandidates.size} call expressions")
   val target = targetCandidates.head
 
   val canonicalDeclarations = declarations

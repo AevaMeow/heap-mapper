@@ -216,6 +216,176 @@ class JoernSourceFrontendSpec extends Specification {
         arguments.any { it.endsWith("export-operation-flow.sc") }
     }
 
+    private SourceAnalysisResult analyzeWithRefusingJoern(String reasonJson) {
+        def source = temporaryDirectory.resolve("artifact.c")
+        Files.writeString(source, "int inspect_artifact(void *root) { return 0; }\n")
+        def fixture = temporaryDirectory.resolve("slice.json")
+        Files.writeString(fixture, minimalSlice(source))
+        def joernParse = executable("joern-parse", '''#!/bin/sh
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then
+                shift
+                output="$1"
+              fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        def joern = executable("joern", """#!/bin/sh
+            output=""
+            reason=""
+            for argument in "\$@"; do
+              case "\$argument" in
+                outputFile=*) output="\${argument#outputFile=}" ;;
+                reasonFile=*) reason="\${argument#reasonFile=}" ;;
+              esac
+            done
+            cp '${fixture}' "\$output"
+            printf '%s' '${reasonJson}' > "\$reason"
+            echo 'ambiguous target at artifact.c:10:16: 2 call expressions'
+            exit 1
+        """.stripIndent())
+        def frontend = new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+        frontend.analyze(new SourceAnalysisRequest(
+            source,
+            new TargetPoint("inspect_artifact", new SourceLocation(source.toString(), 10, 16))
+        ))
+    }
+
+    def "a typed refusal of the slice exporter is reported as an unsupported target with the exporter's message"() {
+        when:
+        def result = analyzeWithRefusingJoern('{"reason":"AMBIGUOUS_TARGET","message":"ambiguous target at artifact.c:10:16: 2 call expressions"}')
+
+        then:
+        result instanceof SourceAnalysisResult.Unsupported
+        def refused = (SourceAnalysisResult.Unsupported) result
+        refused.reasonCode() == "AMBIGUOUS_TARGET"
+        refused.reason() == "ambiguous target at artifact.c:10:16: 2 call expressions"
+    }
+
+    def "an export failure with #description stays a technical failure"() {
+        when:
+        analyzeWithRefusingJoern(reasonJson)
+
+        then:
+        def error = thrown(IOException)
+        error.message.contains("joern export failed with exit code 1")
+        error.message.contains("ambiguous target at artifact.c:10:16: 2 call expressions")
+
+        where:
+        description                       | reasonJson
+        "an unknown reason code"          | '{"reason":"SOMETHING_ELSE","message":"ambiguous target at artifact.c:10:16: 2 call expressions"}'
+        "a reason without a message"      | '{"reason":"AMBIGUOUS_TARGET","message":""}'
+        "a malformed reason file"         | '{"reason":"AMBIGUOUS_TARGET",'
+        "a reason that is not an object"  | '["AMBIGUOUS_TARGET"]'
+    }
+
+    def "the diagnostic of the refusal is the exporter's message, and a batch reports it as unsupported"() {
+        given:
+        def source = temporaryDirectory.resolve("artifact.c")
+        Files.writeString(source, "int inspect_artifact(void *root) { return 0; }\n")
+        def fixture = temporaryDirectory.resolve("slice.json")
+        Files.writeString(fixture, minimalSlice(source))
+        def joernParse = executable("joern-parse", '''#!/bin/sh
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then
+                shift
+                output="$1"
+              fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        def joern = executable("joern", """#!/bin/sh
+            reason=""
+            for argument in "\$@"; do
+              case "\$argument" in reasonFile=*) reason="\${argument#reasonFile=}" ;; esac
+            done
+            echo 'creating project'
+            printf '%s' '{"reason":"AMBIGUOUS_TARGET","message":"ambiguous target at artifact.c:10:16: 2 call expressions"}' > "\$reason"
+            echo 'replpp error: exit code was 1'
+            exit 1
+        """.stripIndent())
+        def frontend = new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+
+        when:
+        def session = frontend.openSession(source)
+        def entries
+        try (def open = session) {
+            def target = new TargetPoint("inspect_artifact", new SourceLocation(source.toString(), 10, 16))
+            entries = open.analyzeAll([target]).entries()
+        }
+
+        then:
+        entries.size() == 1
+        entries.first() instanceof JoernSliceBatchResult.Failure
+        def failure = (JoernSliceBatchResult.Failure) entries.first()
+        failure.kind() == JoernSliceBatchResult.FailureKind.UNSUPPORTED
+        failure.reasonCode() == "AMBIGUOUS_TARGET"
+        failure.diagnostic() == "ambiguous target at artifact.c:10:16: 2 call expressions"
+    }
+
+    def "a reason file left next to a successful export does not change the result"() {
+        given:
+        def source = temporaryDirectory.resolve("artifact.c")
+        Files.writeString(source, "int inspect_artifact(void *root) { return 0; }\n")
+        def fixture = temporaryDirectory.resolve("slice.json")
+        Files.writeString(fixture, minimalSlice(source))
+        def joernParse = executable("joern-parse", '''#!/bin/sh
+            output=""
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = "--output" ]; then
+                shift
+                output="$1"
+              fi
+              shift
+            done
+            printf 'fake cpg\n' > "$output"
+        '''.stripIndent())
+        def joern = executable("joern", """#!/bin/sh
+            output=""
+            reason=""
+            for argument in "\$@"; do
+              case "\$argument" in
+                outputFile=*) output="\${argument#outputFile=}" ;;
+                reasonFile=*) reason="\${argument#reasonFile=}" ;;
+              esac
+            done
+            cp '${fixture}' "\$output"
+            printf '%s' '{"reason":"AMBIGUOUS_TARGET","message":"stale"}' > "\$reason"
+        """.stripIndent())
+        def frontend = new JoernSourceFrontend(joernParse, joern, Duration.ofSeconds(5))
+
+        when:
+        def result = frontend.analyze(new SourceAnalysisRequest(
+            source,
+            new TargetPoint("inspect_artifact", new SourceLocation(source.toString(), 10, 16))
+        ))
+
+        then:
+        result instanceof SourceAnalysisResult.Success
+    }
+
+    def "the refusal reader accepts only a known reason with a non-blank message"() {
+        expect:
+        JoernSourceSession.reasonFileFor(Path.of("w", "000003-slice.json")) == Path.of("w", "000003-slice-reason.json")
+        JoernSourceSession.readRefusal(temporaryDirectory.resolve("absent.json")) == null
+
+        when:
+        def directory = Files.createDirectories(temporaryDirectory.resolve("reasons"))
+        def write = { String name, String text -> Files.writeString(directory.resolve(name), text); directory.resolve(name) }
+
+        then:
+        JoernSourceSession.readRefusal(write("known.json", '{"reason":"AMBIGUOUS_TARGET","message":"ambiguous"}')).reasonCode() == "AMBIGUOUS_TARGET"
+        JoernSourceSession.readRefusal(write("unknown.json", '{"reason":"TARGET_NOT_FOUND","message":"none"}')) == null
+        JoernSourceSession.readRefusal(write("code.json", '{"reason":"ambiguous target","message":"x"}')) == null
+        JoernSourceSession.readRefusal(write("blank.json", '{"reason":"AMBIGUOUS_TARGET","message":" "}')) == null
+        JoernSourceSession.readRefusal(write("array.json", '[1]')) == null
+        JoernSourceSession.readRefusal(write("missing.json", '{"message":"no reason"}')) == null
+    }
+
     private Path executable(String name, String contents) {
         def path = temporaryDirectory.resolve(name)
         Files.writeString(path, contents)

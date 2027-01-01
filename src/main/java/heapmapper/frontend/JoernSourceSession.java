@@ -1,5 +1,7 @@
 package heapmapper.frontend;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import heapmapper.SourceDigest;
 import heapmapper.cpg.CpgSlice;
 import heapmapper.cpg.CpgSliceJsonReader;
@@ -25,7 +27,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import static heapmapper.frontend.JoernSessionMetrics.ExportKind;
 import static heapmapper.frontend.JoernSessionMetrics.Outcome;
@@ -267,27 +271,32 @@ public final class JoernSourceSession implements AutoCloseable {
                         unsupported.reasonCode(), unsupported.diagnostic());
             }
         }
-        return export(source, ExportKind.TARGET_SLICE, "slice", output -> {
-            runExporter(
-                    "joern export",
-                    sliceExporter,
-                    source,
-                    output,
-                    List.of(
-                            "--param", "functionName=" + canonicalTarget.function(),
-                            "--param", "targetLine=" + canonicalTarget.location().line(),
-                            "--param", "targetColumn="
-                                    + (canonicalTarget.location().column() == null
-                                            ? 0
-                                            : canonicalTarget.location().column())));
-            CpgSlice slice = CpgSliceJsonReader.read(output);
-            if (!targetMatches(canonicalTarget, slice.target().point())) {
-                throw new IOException(
-                        "Joern CPG slice target does not match the request: "
-                                + slice.target().point());
-            }
-            return new SourceAnalysisResult.Success(slice);
-        });
+        try {
+            return export(source, ExportKind.TARGET_SLICE, "slice", output -> {
+                runExporter(
+                        "joern export",
+                        sliceExporter,
+                        source,
+                        output,
+                        List.of(
+                                "--param", "functionName=" + canonicalTarget.function(),
+                                "--param", "targetLine=" + canonicalTarget.location().line(),
+                                "--param", "targetColumn="
+                                        + (canonicalTarget.location().column() == null
+                                                ? 0
+                                                : canonicalTarget.location().column()),
+                                "--param", "reasonFile=" + reasonFileFor(output)));
+                CpgSlice slice = CpgSliceJsonReader.read(output);
+                if (!targetMatches(canonicalTarget, slice.target().point())) {
+                    throw new IOException(
+                            "Joern CPG slice target does not match the request: "
+                                    + slice.target().point());
+                }
+                return new SourceAnalysisResult.Success(slice);
+            });
+        } catch (ExportRefusedException refused) {
+            return new SourceAnalysisResult.Unsupported(refused.reasonCode(), refused.getMessage());
+        }
     }
 
     public synchronized JoernSliceBatchResult analyzeAll(List<TargetPoint> requestedTargets) {
@@ -393,6 +402,47 @@ public final class JoernSourceSession implements AutoCloseable {
         }
     }
 
+    /** Reason codes of the slice exporter that the session reports as an unsupported target, not as a technical failure. */
+    private static final Set<String> EXPORT_REFUSALS = Set.of("AMBIGUOUS_TARGET");
+    private static final Pattern REASON_CODE = Pattern.compile("[A-Z][A-Z0-9_]*");
+
+    static Path reasonFileFor(Path output) {
+        return output.resolveSibling(output.getFileName().toString().replaceFirst("\\.json$", "-reason.json"));
+    }
+
+    /** Reads the typed refusal the exporter wrote next to its output; anything unexpected stays a technical failure. */
+    static ExportRefusedException readRefusal(Path reasonFile) {
+        if (!Files.isRegularFile(reasonFile)) return null;
+        try {
+            JsonNode root = new ObjectMapper().readTree(reasonFile.toFile());
+            JsonNode reason = root.path("reason");
+            JsonNode message = root.path("message");
+            if (!reason.isTextual() || !message.isTextual()
+                    || !REASON_CODE.matcher(reason.textValue()).matches()
+                    || message.textValue().isBlank()
+                    || !EXPORT_REFUSALS.contains(reason.textValue())) {
+                return null;
+            }
+            return new ExportRefusedException(reason.textValue(), message.textValue());
+        } catch (IOException | RuntimeException error) {
+            return null;
+        }
+    }
+
+    /** The exporter reported a known, typed reason for refusing the request. */
+    static final class ExportRefusedException extends IOException {
+        private final String reasonCode;
+
+        ExportRefusedException(String reasonCode, String message) {
+            super(message);
+            this.reasonCode = reasonCode;
+        }
+
+        String reasonCode() {
+            return reasonCode;
+        }
+    }
+
     private void runExporter(
             String stage,
             Path script,
@@ -415,7 +465,13 @@ public final class JoernSourceSession implements AutoCloseable {
         arguments.add("outputFile=" + output);
         Path log = workspace.resolve(String.format("%06d-%s.log", exportSequence,
                 stage.replace(' ', '-')));
-        runProcess(stage, joern, arguments, workspace, log, timeout);
+        try {
+            runProcess(stage, joern, arguments, workspace, log, timeout);
+        } catch (IOException failure) {
+            ExportRefusedException refused = readRefusal(reasonFileFor(output));
+            if (refused != null) throw refused;
+            throw failure;
+        }
     }
 
     private void ensureCurrent() throws IOException {
